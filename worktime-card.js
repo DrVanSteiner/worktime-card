@@ -1,5 +1,5 @@
 /* Worktime Card: view and edit working hours in Home Assistant */
-const VERSION = '0.6.0';
+const VERSION = '0.6.1';
 
 const DEFAULTS = {
   title: '',
@@ -10,6 +10,7 @@ const DEFAULTS = {
   today_total_entity: 'sensor.worktime_today',
   today_balance_entity: 'sensor.worktime_balance_today',
   running_start_entity: 'input_datetime.worktime_block_start',
+  running_location_entity: 'input_text.worktime_block_location',
   workday_calendar: 'calendar.workday_sensor_calendar',
   refresh_event: 'worktime_updated',
   absence_calendars: [],
@@ -136,9 +137,10 @@ function toEntries(blocks) {
       if (inputTime(b.start) !== inputTime(last.end)) last.breaks.push({ from: last.end, to: b.start });
       last.end = b.end;
       last.running = b.running;
+      last.pending = b.pending;
       last.blocks.push(b);
     } else {
-      entries.push({ location: b.location, start: b.start, end: b.end, running: b.running, breaks: [], blocks: [b] });
+      entries.push({ location: b.location, start: b.start, end: b.end, running: b.running, pending: b.pending, breaks: [], blocks: [b] });
     }
   }
   return entries;
@@ -384,8 +386,19 @@ class WorktimeCard extends HTMLElement {
     }));
   }
 
-  _todayBlocks(today) {
-    return this._recordedToday().filter((b) => b.running && isoDay(b.start) === today);
+  /**
+   * The open block, which is not in the calendar yet: running, or pending while a short interruption may still end.
+   * The sensor also lists finished blocks, those come from the calendar.
+   */
+  _todayBlocks(today, saved) {
+    const { states } = this._hass;
+    const c = this._config;
+    const open = states[c.running_location_entity]?.state;
+    const start = (states[c.running_start_entity]?.attributes.timestamp ?? NaN) * 1000;
+    return this._recordedToday()
+      .filter((b) => isoDay(b.start) === today && (b.running || (b.location === open && +b.start === start)))
+      .filter((b) => !saved.some((s) => Math.floor(s.start / 1000) * 1000 === +b.start))
+      .map((b) => ({ ...b, pending: !b.running }));
   }
 
   /** Shows whole weeks, even if they reach into the neighbouring month. */
@@ -409,7 +422,7 @@ class WorktimeCard extends HTMLElement {
       const reason = this._offReason(day);
       if (day > today && !reason) continue;
       const blocks = this._data.blocks.filter((b) => isoDay(b.start) === day);
-      if (day === today) blocks.push(...this._todayBlocks(today));
+      if (day === today) blocks.push(...this._todayBlocks(today, blocks));
       blocks.sort((a, b) => a.start - b.start);
       const weekend = d.getDay() % 6 === 0;
       if (!blocks.length && reason !== 'sick' && (weekend || day < first)) continue;
@@ -583,6 +596,7 @@ class WorktimeCard extends HTMLElement {
     const goal = this._attr(this._config.today_entity, 'target_end');
     if (d.delta !== null) end = `${end || '<span class="net">0:00 h</span>'}${this._delta(d.delta)}`;
     else if (d.running) end += `<span class="delta open">${goal ? t.targetAt(clock(new Date(goal * 1000))) : ''}</span>`;
+    else if (d.blocks.some((b) => b.pending)) end += `<span class="delta open">${t.notCountedYet}</span>`;
     return `
       <div class="day${d.inMonth ? '' : ' other'}${d.blocks.length ? '' : ' none'}${d.running ? ' running' : ''}" data-day="${d.day}" role="button" tabindex="0"
         aria-label="${weekday} ${d.date.getDate()}.${d.date.getMonth() + 1}., ${esc(primary)}, ${t.edit}">
@@ -679,7 +693,7 @@ class WorktimeCard extends HTMLElement {
       return;
     }
     const today = isoDay(new Date());
-    if (day === today) blocks.push(...this._todayBlocks(today));
+    if (day === today) blocks.push(...this._todayBlocks(today, blocks));
     blocks.sort((a, b) => a.start - b.start);
     this._edit = { day, blocks, sick, entries: toEntries(blocks) };
     const heading = date.toLocaleDateString(this._lang, { weekday: 'long', day: 'numeric', month: 'long' });
@@ -722,14 +736,15 @@ class WorktimeCard extends HTMLElement {
   _appendEntry(entry, i) {
     const t = this._t;
     const known = Object.keys(this._config.locations);
+    const open = entry.running || entry.pending;
     const names = known.includes(entry.location) ? known : [entry.location, ...known];
     this._dialog.querySelector('.entries').insertAdjacentHTML('beforeend', `
       <fieldset data-index="${i}">
-        <div class="line"><select aria-label="${t.location}" ${entry.running ? 'disabled' : ''}>${names.map((n) => `<option ${n === entry.location ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
-          ${entry.running ? '' : `<button type="button" class="icon" data-act="remove" aria-label="${t.deleteBlock}" title="${t.deleteBlock}"><ha-icon icon="mdi:delete"></ha-icon></button>`}</div>
+        <div class="line"><select aria-label="${t.location}" ${open ? 'disabled' : ''}>${names.map((n) => `<option ${n === entry.location ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
+          ${open ? '' : `<button type="button" class="icon" data-act="remove" aria-label="${t.deleteBlock}" title="${t.deleteBlock}"><ha-icon icon="mdi:delete"></ha-icon></button>`}</div>
         <div class="times">
           <label class="field">${t.start}<input type="time" class="from" value="${entry.start ? inputTime(entry.start) : ''}"></label>
-          ${entry.running ? `<span class="field">${t.end}<span class="runs">${t.stillRunning}</span></span>`
+          ${open ? `<span class="field">${t.end}<span class="runs">${entry.running ? t.stillRunning : clock(entry.end)}</span></span>`
       : `<label class="field">${t.end}<input type="time" class="to" value="${entry.end ? inputTime(entry.end) : ''}"></label>`}
         </div>
         <div class="breaks">${entry.breaks.map((p) => this._breakRow(p)).join('')}</div>
@@ -821,7 +836,8 @@ class WorktimeCard extends HTMLElement {
     const spans = [];
     this._dialog.querySelectorAll('fieldset').forEach((row) => {
       const entry = entries[row.dataset.index];
-      const saved = entry.blocks.filter((b) => !b.running);
+      const saved = entry.blocks.filter((b) => !b.running && !b.pending);
+      const open = entry.running || entry.pending;
       if (entry.removed) {
         deletes.push(...saved.map((block) => ({ type: 'delete', block })));
         return;
@@ -832,10 +848,10 @@ class WorktimeCard extends HTMLElement {
         .map((p) => [p.querySelector('.from').value, p.querySelector('.to').value])
         .filter(([a, b]) => a || b);
       if (!entry.blocks.length && !from && !to && !pauses.length) return;
-      if (!from || (!entry.running && !to)) throw new Error(this._t.needTimes);
+      if (!from || (!open && !to)) throw new Error(this._t.needTimes);
       if (pauses.some(([a, b]) => !a || !b)) throw new Error(this._t.needBreakTimes);
       const start = time(from);
-      const end = entry.running ? now : time(to);
+      const end = entry.running ? now : entry.pending ? entry.end : time(to);
       if (end <= start) throw new Error(this._t.endOrder);
       if (end > now) throw new Error(this._t.future);
       // Breaks split the entry into separate blocks.
@@ -850,7 +866,7 @@ class WorktimeCard extends HTMLElement {
       parts.push({ start: begin, end });
       spans.push({ start, end });
       const location = row.querySelector('select').value;
-      if (entry.running) {
+      if (open) {
         const { start: runningStart } = parts.pop();
         if (+runningStart !== +entry.blocks.at(-1).start) upserts.push({ type: 'running', start: runningStart });
       }

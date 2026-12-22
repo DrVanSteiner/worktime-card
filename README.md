@@ -37,6 +37,7 @@ absence_calendars:
 | `today_total_entity` | `sensor.worktime_today` | Worktime today in hours. Optional attribute `sick_today`: the part worked on a sick day |
 | `today_balance_entity` | `sensor.worktime_balance_today` | Balance of today in hours, for the timeline |
 | `running_start_entity` | `input_datetime.worktime_block_start` | Start of the running block |
+| `running_location_entity` | `input_text.worktime_block_location` | Location of the open block, empty when there is none. After work ends, the block stays visible until it is written to the calendar. |
 | `workday_calendar` | `calendar.workday_sensor_calendar` | Calendar of the workdays, used to detect public holidays |
 | `absence_calendars` | empty | Calendars with vacation events |
 | `absence_match` | `[vacation]` | Words that must all appear in the title of a vacation event |
