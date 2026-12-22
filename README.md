@@ -1,57 +1,61 @@
 # Worktime Card
 
-Karte für Home Assistant, die Arbeitszeiten aus einem Kalender anzeigt und bearbeitbar macht.
+A Home Assistant card that shows working hours from a calendar and lets you edit them.
 
-- Beginn, Ende, Pausen und Arbeitszeit für jeden Tag
-- Zeitleiste für heute mit Arbeit, Pausen, Rest bis zum Soll und Überstunden
-- Plus und Minus je Tag, Woche und Monat
-- Beginn, Ende und Pausen korrigieren, Zeiten nachtragen und löschen
-- Urlaub aus Kalendern anzeigen, Krankheitstage eintragen, ändern und löschen
-- Angezeigten Monat als Excel-Datei speichern
-- Folgt dem Theme von Home Assistant, hell und dunkel
+- Start, end, breaks and worktime for every day
+- Timeline of today with work, breaks, time left until the target, and overtime
+- Balance per day, week and month
+- Correct start, end and breaks, add missing entries and delete them
+- Show vacation from calendars; add, change and delete sick days
+- Save the month shown as an Excel file
+- English and German, following your Home Assistant language
+- Follows the Home Assistant theme, light and dark
 
 ## Installation
 
-In Home Assistant unter **Einstellungen > Marketplace** dieses Repository als eigenes Repository der Kategorie „Dashboard“ hinzufügen und installieren.
+In Home Assistant, go to **Settings > Marketplace**, add this repository as a custom repository of the category "Dashboard" and install it.
 
-## Konfiguration
+## Configuration
 
 ```yaml
 type: custom:worktime-card
-calendar: calendar.arbeitszeit
+calendar: calendar.worktime
 locations:
-  Homeoffice: mdi:home-account
-  Büro: mdi:office-building
+  Home office: mdi:home-account
+  Office: mdi:office-building
 absence_calendars:
-  - calendar.urlaub
+  - calendar.vacation
 ```
 
-| Option | Standard | Bedeutung |
+| Option | Default | Description |
 |---|---|---|
-| `calendar` | `calendar.arbeitszeit` | Lokaler Kalender mit den Arbeitsblöcken. Der Titel ist der Arbeitsort. |
-| `locations` | Homeoffice, Büro | Arbeitsorte mit Symbol |
-| `balance_entity` | `sensor.arbeitszeit_tagessaldo` | Attribut `tage`: Liste aus `[Datum, Plus/Minus in Minuten, Arbeitszeit in Minuten]` |
-| `target_entity` | `sensor.arbeitszeit_soll_monat` | Attribut `solltage`: Liste der Tage mit Sollarbeitszeit |
-| `today_entity` | `sensor.arbeitszeit_tagesverlauf` | Attribute `bloecke` (`ort`, `von`, `bis`), `pausen` (`von`, `bis`) und `soll_ende`, jeweils als Unix-Zeit. Ein laufender Block hat `bis: null`. |
-| `today_total_entity` | `sensor.arbeitszeit_auswertung` | Arbeitszeit heute in Stunden. Optionales Attribut `krank_heute`: davon an einem Krankheitstag gearbeitet |
-| `today_balance_entity` | `sensor.arbeitszeit_saldo_heute` | Plus/Minus heute in Stunden, für die Zeitleiste |
-| `running_start_entity` | `input_datetime.arbeitsblock_beginn` | Beginn des laufenden Blocks |
-| `workday_calendar` | `calendar.workday_sensor_kalender` | Kalender der Arbeitstage, um Feiertage zu erkennen |
-| `absence_calendars` | leer | Kalender mit Urlaubseinträgen |
-| `absence_match` | `[urlaub]` | Wörter, die alle im Titel eines Urlaubseintrags stehen müssen |
-| `sick_title` | `Krank` | Titel, unter dem Krankheitstage gespeichert werden |
-| `free_days` | leer | Zusätzliche freie Tage jedes Jahres als `MM-TT`, zum Beispiel `'12-24'` |
+| `calendar` | `calendar.worktime` | Local calendar with the work blocks. The event title is the location. |
+| `locations` | Home office, Office | Work locations with their icon |
+| `balance_entity` | `sensor.worktime_daily_balance` | Attribute `days`: list of `[date, balance in minutes, worktime in minutes]` |
+| `target_entity` | `sensor.worktime_target_month` | Attribute `target_days`: list of the days that have a target worktime |
+| `today_entity` | `sensor.worktime_timeline` | Attributes `blocks` (`location`, `start`, `end`), `breaks` (`start`, `end`) and `target_end`, all in Unix time. A running block has `end: null`. |
+| `today_total_entity` | `sensor.worktime_today` | Worktime today in hours. Optional attribute `sick_today`: the part worked on a sick day |
+| `today_balance_entity` | `sensor.worktime_balance_today` | Balance of today in hours, for the timeline |
+| `running_start_entity` | `input_datetime.worktime_block_start` | Start of the running block |
+| `workday_calendar` | `calendar.workday_sensor_calendar` | Calendar of the workdays, used to detect public holidays |
+| `absence_calendars` | empty | Calendars with vacation events |
+| `absence_match` | `[vacation]` | Words that must all appear in the title of a vacation event |
+| `sick_title` | `Sick` | Title under which sick days are saved |
+| `free_days` | empty | Additional days off every year as `MM-DD`, for example `'12-24'` |
+| `refresh_event` | `worktime_updated` | Event fired after a change, so that the sensors can recalculate |
+| `attributes` | see above | Maps attribute names if your sensors use different ones, for example `target_days: my_days` |
+| `title` | Worktime | First part of the Excel file name |
 
-## Krankheit
+## Sick days
 
-Krankheitstage speichert die Karte als ganztägige Einträge im Kalender aus `calendar`. Sie bleiben damit in Home Assistant. Der Sensor für die Solltage muss diese Einträge berücksichtigen. Damit ein Krankheitstag mit ±0 zählt, muss der Sensor aus `balance_entity` für ihn auch dann 0 melden, wenn an dem Tag gearbeitet wurde.
+The card saves sick days as all-day events in the calendar set in `calendar`, so they stay in Home Assistant. The sensor for the target days has to take these events into account. For a sick day to count as ±0, the sensor in `balance_entity` has to report 0 for it even if you worked on that day.
 
-## Excel-Export
+## Excel export
 
-Der Excel-Knopf neben dem Plus speichert den angezeigten Monat als `.xlsx`, mit einer Zeile je Tag und einer Summenzeile. Ein laufender Tag steht in der Liste, zählt aber noch nicht mit. Die Datei nutzt das Datumssystem 1904, weil Excel negative Zeiten sonst nicht anzeigt.
+The Excel button next to the plus saves the month shown as `.xlsx`, with one row per day and a total row. A running day is listed but not counted yet. The file uses the 1904 date system, because Excel does not show negative times otherwise.
 
-## Pausen
+## Breaks
 
-Eine Pause wird als Lücke zwischen zwei Kalendereinträgen gespeichert. Trägst du eine Pause ein, teilt die Karte den Arbeitsblock an dieser Stelle.
+A break is saved as a gap between two calendar events. When you add a break, the card splits the work block at that point.
 
-Die Karte rechnet Sollzeit und Pausenabzug nicht selbst aus, sondern zeigt die Werte der Sensoren. Nach einer Änderung löst sie das Ereignis `arbeitszeit_aktualisiert` aus, damit die Sensoren neu rechnen können.
+The card does not calculate the target or the break deduction itself. It shows the values of the sensors.

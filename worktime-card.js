@@ -1,27 +1,97 @@
-/* Worktime Card: Arbeitszeiten in Home Assistant anzeigen und bearbeiten */
-const VERSION = '0.5.0';
+/* Worktime Card: view and edit working hours in Home Assistant */
+const VERSION = '0.6.0';
 
 const DEFAULTS = {
-  title: 'Arbeitszeit',
-  calendar: 'calendar.arbeitszeit',
-  balance_entity: 'sensor.arbeitszeit_tagessaldo',
-  target_entity: 'sensor.arbeitszeit_soll_monat',
-  today_entity: 'sensor.arbeitszeit_tagesverlauf',
-  today_total_entity: 'sensor.arbeitszeit_auswertung',
-  today_balance_entity: 'sensor.arbeitszeit_saldo_heute',
-  running_start_entity: 'input_datetime.arbeitsblock_beginn',
-  workday_calendar: 'calendar.workday_sensor_kalender',
+  title: '',
+  calendar: 'calendar.worktime',
+  balance_entity: 'sensor.worktime_daily_balance',
+  target_entity: 'sensor.worktime_target_month',
+  today_entity: 'sensor.worktime_timeline',
+  today_total_entity: 'sensor.worktime_today',
+  today_balance_entity: 'sensor.worktime_balance_today',
+  running_start_entity: 'input_datetime.worktime_block_start',
+  workday_calendar: 'calendar.workday_sensor_calendar',
+  refresh_event: 'worktime_updated',
   absence_calendars: [],
-  absence_match: ['urlaub'],
-  sick_title: 'Krank',
+  absence_match: ['vacation'],
+  sick_title: 'Sick',
   free_days: [],
   locations: {
-    Homeoffice: 'mdi:home-account',
-    Büro: 'mdi:office-building',
+    'Home office': 'mdi:home-account',
+    Office: 'mdi:office-building',
   },
 };
 
-const WEEKDAYS = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
+// Names of the sensor attributes, and of the keys inside blocks and breaks.
+const ATTRIBUTES = {
+  days: 'days',
+  target_days: 'target_days',
+  blocks: 'blocks',
+  breaks: 'breaks',
+  target_end: 'target_end',
+  sick_today: 'sick_today',
+  location: 'location',
+  start: 'start',
+  end: 'end',
+};
+
+const STRINGS = {
+  en: {
+    title: 'Worktime',
+    dateFormat: 'yyyy\\-mm\\-dd',
+    today: 'Today', month: 'Whole month', week: 'Week', loading: 'Loading …',
+    previousMonth: 'Previous month', nextMonth: 'Next month', add: 'Add entry', export: 'Save as Excel file',
+    vacation: 'Vacation', sick: 'Sick', holiday: 'Public holiday', free: 'Day off', noTimes: 'No times recorded',
+    noEntries: 'There are no entries in this month.',
+    target: (time) => `Target ${time} h`, notCounted: ', today not counted yet',
+    vacationDays: (n) => `${n} vacation ${n === 1 ? 'day' : 'days'}`, sickDays: (n) => `${n} sick ${n === 1 ? 'day' : 'days'}`,
+    noTarget: 'No target', sickToday: 'Sick, counts as ±0', of: (time) => `of ${time} h`,
+    reachedAt: (time) => `, target reached at ${time}`, reached: (time) => `Target of ${time} h reached`, left: (time) => `${time} h left`,
+    work: 'Work', overtime: 'Overtime', break: 'Break', rest: 'Left until target', now: 'Now', range: (from, to) => `${from} to ${to}`,
+    running: 'running', targetAt: (time) => `Target ${time}`, breaks: (list) => `Break ${list}`,
+    deducted: (min) => `${min} min deducted`, deductedBreak: (min) => `${min} min break`, edit: 'edit',
+    worktime: 'Worktime', day: 'Day', addBlock: 'Add work block', breakHint: 'Breaks of 15 minutes or more count towards the statutory break.',
+    firstDay: 'First day', lastDay: 'Last day', deleteSick: 'Delete sick leave', sickHint: 'Sick days count as ±0, even if you worked on them.',
+    cancel: 'Cancel', save: 'Save', location: 'Location', deleteBlock: 'Delete work block', start: 'Start', end: 'End', stillRunning: 'still running',
+    addBreak: 'Add break', breakFrom: 'Break from', breakTo: 'to', deleteBreak: 'Delete break', undoDelete: 'Undo delete',
+    columns: { week: 'Week', day: 'Day', date: 'Date', start: 'Start', end: 'End', breaks: 'Breaks', taken: 'Break taken', deducted: 'Break deducted', net: 'Worktime', target: 'Target', balance: 'Balance', location: 'Location', note: 'Note' },
+    total: 'Total', vacationTotal: 'Vacation days', sickTotal: 'Sick days', runningNotCounted: 'running, not counted', notCountedYet: 'not counted yet',
+    calendarMissing: (id) => `${id} was not found.`, loadFailed: 'The calendar could not be loaded.', saveFailed: 'Saving failed.',
+    needSickDays: 'Please enter the first and last day.', sickOrder: 'The last day must not be before the first day.', sickOverlap: 'Sick leave is already entered for this period.',
+    needTimes: 'Please enter start and end.', needBreakTimes: 'Please enter start and end for every break.', endOrder: 'The end must be after the start.',
+    future: 'Times in the future cannot be entered.', breakOrder: 'The end of a break must be after its start.',
+    breakOutside: 'Breaks must be within the worktime and must not overlap.', blockOverlap: 'The work blocks overlap.',
+  },
+  de: {
+    title: 'Arbeitszeit',
+    dateFormat: 'dd\\.mm\\.yyyy',
+    today: 'Heute', month: 'Gesamter Monat', week: 'Woche', loading: 'Wird geladen …',
+    previousMonth: 'Vorheriger Monat', nextMonth: 'Nächster Monat', add: 'Nachtragen', export: 'Als Excel-Datei speichern',
+    vacation: 'Urlaub', sick: 'Krank', holiday: 'Feiertag', free: 'Frei', noTimes: 'Keine Zeiten erfasst',
+    noEntries: 'In diesem Monat gibt es keine Einträge.',
+    target: (time) => `Soll ${time} h`, notCounted: ', heute noch nicht mitgezählt',
+    vacationDays: (n) => `${n} ${n === 1 ? 'Urlaubstag' : 'Urlaubstage'}`, sickDays: (n) => `${n} ${n === 1 ? 'Krankheitstag' : 'Krankheitstage'}`,
+    noTarget: 'Kein Soll', sickToday: 'Krank, zählt mit ±0', of: (time) => `von ${time} h`,
+    reachedAt: (time) => `, Soll erreicht um ${time}`, reached: (time) => `Soll von ${time} h erreicht`, left: (time) => `noch ${time} h`,
+    work: 'Arbeit', overtime: 'Überstunden', break: 'Pause', rest: 'Noch bis zum Soll', now: 'Jetzt', range: (from, to) => `${from} bis ${to}`,
+    running: 'läuft', targetAt: (time) => `Soll ${time}`, breaks: (list) => `Pause ${list}`,
+    deducted: (min) => `${min} min abgezogen`, deductedBreak: (min) => `${min} min Pause`, edit: 'bearbeiten',
+    worktime: 'Arbeitszeit', day: 'Tag', addBlock: 'Weiterer Arbeitsblock', breakHint: 'Pausen ab 15 Minuten werden auf die gesetzliche Pause angerechnet.',
+    firstDay: 'Erster Tag', lastDay: 'Letzter Tag', deleteSick: 'Krankheit löschen', sickHint: 'Krankheitstage zählen mit ±0, auch wenn an ihnen gearbeitet wurde.',
+    cancel: 'Abbrechen', save: 'Speichern', location: 'Arbeitsort', deleteBlock: 'Arbeitsblock löschen', start: 'Beginn', end: 'Ende', stillRunning: 'läuft noch',
+    addBreak: 'Pause hinzufügen', breakFrom: 'Pause von', breakTo: 'bis', deleteBreak: 'Pause löschen', undoDelete: 'Löschen zurücknehmen',
+    columns: { week: 'KW', day: 'Tag', date: 'Datum', start: 'Beginn', end: 'Ende', breaks: 'Pausen', taken: 'Pause genommen', deducted: 'Pause abgezogen', net: 'Arbeitszeit', target: 'Soll', balance: 'Plus/Minus', location: 'Arbeitsort', note: 'Bemerkung' },
+    total: 'Summe', vacationTotal: 'Urlaubstage', sickTotal: 'Krankheitstage', runningNotCounted: 'läuft, nicht mitgezählt', notCountedYet: 'noch nicht mitgezählt',
+    calendarMissing: (id) => `${id} wurde nicht gefunden.`, loadFailed: 'Der Kalender konnte nicht geladen werden.', saveFailed: 'Speichern hat nicht geklappt.',
+    needSickDays: 'Bitte den ersten und letzten Tag angeben.', sickOrder: 'Der letzte Tag darf nicht vor dem ersten liegen.', sickOverlap: 'Für diesen Zeitraum ist schon Krankheit eingetragen.',
+    needTimes: 'Bitte Beginn und Ende angeben.', needBreakTimes: 'Bitte bei jeder Pause Beginn und Ende angeben.', endOrder: 'Das Ende muss nach dem Beginn liegen.',
+    future: 'Zeiten in der Zukunft lassen sich nicht eintragen.', breakOrder: 'Das Ende einer Pause muss nach ihrem Beginn liegen.',
+    breakOutside: 'Pausen müssen innerhalb der Arbeitszeit liegen und dürfen sich nicht überschneiden.', blockOverlap: 'Die Arbeitsblöcke überschneiden sich.',
+  },
+};
+
+const OFF_ICONS = { vacation: 'mdi:beach', sick: 'mdi:emoticon-sick-outline', holiday: 'mdi:party-popper', free: 'mdi:calendar-blank' };
+
 const MIN_BREAK_MS = 15 * 60000;
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -41,7 +111,7 @@ function isoWeek(date) {
   return Math.ceil(((d - Date.UTC(d.getUTCFullYear(), 0, 1)) / 86400000 + 1) / 7);
 }
 
-/** Bruttozeit und genommene Pausen eines Tages, Überschneidungen zählen nur einmal. */
+/** Gross time and breaks taken on a day. Overlaps count only once. */
 function summarize(blocks) {
   let gross = 0;
   const breaks = [];
@@ -55,8 +125,8 @@ function summarize(blocks) {
 }
 
 /**
- * Fasst aufeinanderfolgende Blöcke am selben Ort zu einem Eintrag zusammen.
- * Die Lücken dazwischen sind die Pausen dieses Eintrags.
+ * Merges consecutive blocks at the same location into one entry.
+ * The gaps between them are the breaks of that entry.
  */
 function toEntries(blocks) {
   const entries = [];
@@ -74,7 +144,7 @@ function toEntries(blocks) {
   return entries;
 }
 
-/* ---------- Excel-Export ---------- */
+/* ---------- Excel export ---------- */
 
 const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
   let c = n;
@@ -88,7 +158,7 @@ function crc32(bytes) {
   return ~c >>> 0;
 }
 
-/** Packt Textdateien unkomprimiert in ein ZIP-Archiv, mehr braucht das Format .xlsx nicht. */
+/** Packs text files into an uncompressed ZIP archive, which is all .xlsx needs. */
 function zip(files) {
   const encoder = new TextEncoder();
   const parts = [];
@@ -103,7 +173,7 @@ function zip(files) {
     const name = encoder.encode(path);
     const data = encoder.encode(text);
     const crc = crc32(data);
-    // Version, UTF-8-Namen, keine Kompression, festes Datum 1.1.1980, Prüfsumme und Größen.
+    // Version, UTF-8 names, no compression, fixed date 1980-01-01, checksum and sizes.
     const common = (at) => [[at, 2, 20], [at + 2, 2, 0x800], [at + 8, 2, 0x21], [at + 10, 4, crc],
       [at + 14, 4, data.length], [at + 18, 4, data.length], [at + 22, 2, name.length]];
     parts.push(record(30, [[0, 4, 0x04034b50], ...common(4)]), name, data);
@@ -116,18 +186,18 @@ function zip(files) {
   return new Blob([...parts, ...directory, end], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
 }
 
-// Reihenfolge der Zellformate in styles.xml
-const CELL = { text: 0, head: 1, date: 2, time: 3, hours: 4, saldo: 5, sumText: 6, sumHours: 7, sumSaldo: 8, headText: 9, number: 10 };
+// Order of the cell formats in styles.xml
+const CELL = { text: 0, head: 1, date: 2, time: 3, hours: 4, delta: 5, sumText: 6, sumHours: 7, sumDelta: 8, headText: 9, number: 10 };
 
 const XLSX_COLUMNS = [
-  ['KW', 8], ['Tag', 8], ['Datum', 12], ['Beginn', 9], ['Ende', 9], ['Pausen', 24], ['Pause genommen', 16],
-  ['Pause abgezogen', 16], ['Arbeitszeit', 12], ['Soll', 9], ['Plus/Minus', 12], ['Arbeitsort', 24], ['Bemerkung', 26],
+  ['week', 8], ['day', 8], ['date', 12], ['start', 9], ['end', 9], ['breaks', 24], ['taken', 16],
+  ['deducted', 16], ['net', 12], ['target', 9], ['balance', 12], ['location', 24], ['note', 26],
 ];
 
-const XLSX_TEXT_COLUMNS = ['Pausen', 'Arbeitsort', 'Bemerkung'];
+const XLSX_TEXT_COLUMNS = ['breaks', 'location', 'note'];
 
-/** Baut die Arbeitsmappe aus Zeilen von Zellen [Wert, Format, Formel]. */
-function workbook(sheetName, rows) {
+/** Builds the workbook from rows of cells [value, format, formula]. */
+function workbook(sheetName, dateFormat, rows) {
   const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
   const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
   const office = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -145,13 +215,13 @@ function workbook(sheetName, rows) {
   return zip({
     '[Content_Types].xml': `${xml}<Types xmlns="${pkg}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${type}.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="${type}.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="${type}.styles+xml"/></Types>`,
     '_rels/.rels': `${xml}<Relationships xmlns="${pkg}/relationships"><Relationship Id="rId1" Type="${office}/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
-    // Nur mit dem Datumssystem 1904 zeigt Excel negative Zeiten an.
+    // Excel shows negative times only with the 1904 date system.
     'xl/workbook.xml': `${xml}<workbook xmlns="${main}" xmlns:r="${office}"><workbookPr date1904="1"/><sheets><sheet name="${esc(sheetName)}" sheetId="1" r:id="rId1"/></sheets></workbook>`,
     'xl/_rels/workbook.xml.rels': `${xml}<Relationships xmlns="${pkg}/relationships"><Relationship Id="rId1" Type="${office}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${office}/styles" Target="styles.xml"/></Relationships>`,
-    'xl/styles.xml': `${xml}<styleSheet xmlns="${main}"><numFmts count="4"><numFmt numFmtId="164" formatCode="dd\\.mm\\.yyyy"/><numFmt numFmtId="165" formatCode="hh:mm"/><numFmt numFmtId="166" formatCode="[h]:mm"/><numFmt numFmtId="167" formatCode="&quot;+&quot;[h]:mm;&quot;-&quot;[h]:mm;[h]:mm"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE8EEF4"/></patternFill></fill></fills><borders count="2"><border/><border><left/><right/><top style="thin"><color auto="1"/></top><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="11">${[
+    'xl/styles.xml': `${xml}<styleSheet xmlns="${main}"><numFmts count="4"><numFmt numFmtId="164" formatCode="${dateFormat}"/><numFmt numFmtId="165" formatCode="hh:mm"/><numFmt numFmtId="166" formatCode="[h]:mm"/><numFmt numFmtId="167" formatCode="&quot;+&quot;[h]:mm;&quot;-&quot;[h]:mm;[h]:mm"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE8EEF4"/></patternFill></fill></fills><borders count="2"><border/><border><left/><right/><top style="thin"><color auto="1"/></top><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="11">${[
       xf(0), xf(0, 1, 2, 0, center), xf(164, 0, 0, 0, center), xf(165, 0, 0, 0, center), xf(166, 0, 0, 0, center), xf(167, 0, 0, 0, center),
       xf(0, 1, 0, 1), xf(166, 1, 0, 1, center), xf(167, 1, 0, 1, center), xf(0, 1, 2), xf(0, 0, 0, 0, center),
-    ].join('')}</cellXfs><cellStyles count="1"><cellStyle name="Standard" xfId="0" builtinId="0"/></cellStyles></styleSheet>`,
+    ].join('')}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`,
     'xl/worksheets/sheet1.xml': `${xml}<worksheet xmlns="${main}"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${
       XLSX_COLUMNS.map(([, width], i) => `<col min="${i + 1}" max="${i + 1}" width="${width}" customWidth="1"/>`).join('')}</cols><sheetData>${
       rows.map((row, r) => `<row r="${r + 1}">${row.map((value, c) => cell(value, c, r)).join('')}</row>`).join('')
@@ -184,9 +254,9 @@ class WorktimeCard extends HTMLElement {
   }
 
   setConfig(config) {
-    this._config = { ...DEFAULTS, ...config };
+    this._config = { ...DEFAULTS, ...config, attributes: { ...ATTRIBUTES, ...config.attributes } };
     if (!Object.keys(this._config.locations || {}).length) {
-      throw new Error('„locations“ muss mindestens einen Arbeitsort enthalten.');
+      throw new Error('"locations" must contain at least one location.');
     }
     if (this._hass) this._load();
   }
@@ -201,10 +271,25 @@ class WorktimeCard extends HTMLElement {
       this._load();
       return;
     }
+    if (old.locale?.language !== hass.locale?.language) this._render();
     const changed = (id) => old.states[id] !== hass.states[id];
-    // Ein beendeter oder korrigierter Block ändert den Tagessaldo, dann neu laden.
+    // A finished or corrected block changes the daily balance, so reload.
     if (changed(c.balance_entity) || changed(c.calendar)) this._load();
     else if ([c.target_entity, c.today_entity, c.today_total_entity, c.today_balance_entity].some(changed)) this._render();
+  }
+
+  get _lang() {
+    const lang = (this._hass?.locale?.language || this._hass?.language || 'en').split('-')[0];
+    return STRINGS[lang] ? lang : 'en';
+  }
+
+  get _t() {
+    return STRINGS[this._lang];
+  }
+
+  /** Reads a sensor attribute under its configured name. */
+  _attr(entity, key) {
+    return this._hass.states[entity]?.attributes?.[this._config.attributes[key]];
   }
 
   getCardSize() {
@@ -236,7 +321,7 @@ class WorktimeCard extends HTMLElement {
         ...c.absence_calendars.map((id) => this._events(id, start, end)),
       ]);
       if (request !== this._request) return;
-      if (!work) throw new Error(`${c.calendar} wurde nicht gefunden.`);
+      if (!work) throw new Error(this._t.calendarMissing(c.calendar));
       const blocks = work
         .filter((e) => e.start.dateTime)
         .map((e) => ({
@@ -256,12 +341,12 @@ class WorktimeCard extends HTMLElement {
       this._error = null;
     } catch (err) {
       if (request !== this._request) return;
-      this._error = err.message || 'Der Kalender konnte nicht geladen werden.';
+      this._error = err.message || this._t.loadFailed;
     }
     this._render();
   }
 
-  /** Krankheit steht als ganztägiger Eintrag im Arbeitszeitkalender. */
+  /** Sick leave is an all-day event in the worktime calendar. */
   _isSick(event) {
     return !!event.start.date && (event.summary || '').toLowerCase().includes(this._config.sick_title.toLowerCase());
   }
@@ -271,43 +356,51 @@ class WorktimeCard extends HTMLElement {
       uid: event.uid,
       description: event.description,
       from: event.start.date || event.start.dateTime.slice(0, 10),
-      // Das Ende ganztägiger Einträge ist der Folgetag.
+      // All-day events end on the following day.
       to: event.end.date ? isoDay(addDays(parseDay(event.end.date), -1)) : event.end.dateTime.slice(0, 10),
     };
   }
 
-  /** Grund für einen Tag ohne Soll. Feiertage und freie Tage verbrauchen keinen Urlaub. */
+  /** Why a day has no target. Public holidays and days off do not use up vacation. */
   _offReason(day) {
     const { absent, sick, workdays } = this._data;
     const covers = (list) => list.some((a) => a.from <= day && day <= a.to);
     const weekend = parseDay(day).getDay() % 6 === 0;
-    if (!weekend && this._config.free_days.includes(day.slice(5))) return 'Frei';
-    if (!weekend && workdays && !workdays.has(day)) return 'Feiertag';
-    if (covers(sick)) return 'Krank';
-    if (!weekend && covers(absent)) return 'Urlaub';
+    if (!weekend && this._config.free_days.includes(day.slice(5))) return 'free';
+    if (!weekend && workdays && !workdays.has(day)) return 'holiday';
+    if (covers(sick)) return 'sick';
+    if (!weekend && covers(absent)) return 'vacation';
     return null;
   }
 
-  _todayBlocks(today) {
-    const list = this._hass.states[this._config.today_entity]?.attributes?.bloecke || [];
-    return list
-      .filter((b) => b.bis === null && isoDay(new Date(b.von * 1000)) === today)
-      .map((b) => ({ location: b.ort, start: new Date(b.von * 1000), end: new Date(), running: true }));
+  /** Blocks of the today sensor, given in Unix time. A running block has no end. */
+  _recordedToday() {
+    const { location, start, end } = this._config.attributes;
+    return (this._attr(this._config.today_entity, 'blocks') || []).map((b) => ({
+      location: b[location],
+      start: new Date(b[start] * 1000),
+      end: b[end] === null ? new Date() : new Date(b[end] * 1000),
+      running: b[end] === null,
+    }));
   }
 
-  /** Angezeigt werden ganze Wochen, auch wenn sie in den Nachbarmonat reichen. */
+  _todayBlocks(today) {
+    return this._recordedToday().filter((b) => b.running && isoDay(b.start) === today);
+  }
+
+  /** Shows whole weeks, even if they reach into the neighbouring month. */
   _range() {
     const m = this._month;
     return [monday(m), addDays(monday(new Date(m.getFullYear(), m.getMonth() + 1, 0)), 7)];
   }
 
-  /** Alle anzuzeigenden Tage, neuester zuerst. */
+  /** All days to show, newest first. */
   _days() {
     const { states } = this._hass;
     const c = this._config;
     const today = isoDay(new Date());
-    const balance = new Map((states[c.balance_entity]?.attributes?.tage || []).map((t) => [t[0], t]));
-    const targets = new Set(states[c.target_entity]?.attributes?.solltage || []);
+    const balance = new Map((this._attr(c.balance_entity, 'days') || []).map((t) => [t[0], t]));
+    const targets = new Set(this._attr(c.target_entity, 'target_days') || []);
     const first = [...targets, ...balance.keys()].sort()[0] || today;
     const [start, end] = this._range();
     const days = [];
@@ -319,22 +412,22 @@ class WorktimeCard extends HTMLElement {
       if (day === today) blocks.push(...this._todayBlocks(today));
       blocks.sort((a, b) => a.start - b.start);
       const weekend = d.getDay() % 6 === 0;
-      if (!blocks.length && reason !== 'Krank' && (weekend || day < first)) continue;
+      if (!blocks.length && reason !== 'sick' && (weekend || day < first)) continue;
       const { gross, breaks } = summarize(blocks);
       const entry = balance.get(day);
       let net = entry ? entry[2] : null;
       if (day === today && net === null) {
         net = Math.round(Number(states[c.today_total_entity]?.state || 0) * 60);
       }
-      const off = reason || (!blocks.length && !targets.has(day) ? 'Frei' : null);
+      const off = reason || (!blocks.length && !targets.has(day) ? 'free' : null);
       const running = blocks.some((b) => b.running);
       days.push({
         day, date: d, blocks, running, net, off, breaks, weekend,
         today: day === today,
         inMonth: d.getMonth() === this._month.getMonth(),
-        // Beim laufenden Tag weichen Brutto und Netto nur durch Rundung ab, solange keine Pflichtpause fällig ist.
+        // On a running day, gross and net differ only by rounding until a mandatory break is due.
         deducted: net === null || (running && gross <= 360) ? 0 : Math.max(0, gross - net),
-        saldo: entry ? entry[1] : null,
+        delta: entry ? entry[1] : null,
       });
     }
     return days.reverse();
@@ -342,36 +435,37 @@ class WorktimeCard extends HTMLElement {
 
   _render() {
     if (!this._config || !this._hass) return;
-    const title = this._month.toLocaleDateString('de-DE', { month: 'long', year: 'numeric' });
+    const t = this._t;
+    const title = this._month.toLocaleDateString(this._lang, { month: 'long', year: 'numeric' });
     const now = new Date();
-    // Kommende Monate zeigen bereits eingetragene Abwesenheiten.
+    // Upcoming months show absences that are already entered.
     const last = this._month >= new Date(now.getFullYear() + 1, now.getMonth(), 1);
     const nav = `${this._today()}
       <header>
         <h1>${title}</h1>
-        <button class="icon" data-act="prev" aria-label="Vorheriger Monat"><ha-icon icon="mdi:chevron-left"></ha-icon></button>
-        <button class="icon" data-act="next" aria-label="Nächster Monat" ${last ? 'disabled' : ''}><ha-icon icon="mdi:chevron-right"></ha-icon></button>
-        <button class="icon" data-act="export" aria-label="Als Excel-Datei speichern" title="Als Excel-Datei speichern" disabled><ha-icon icon="mdi:microsoft-excel"></ha-icon></button>
-        <button class="icon" data-act="add" aria-label="Nachtragen" title="Nachtragen"><ha-icon icon="mdi:plus"></ha-icon></button>
+        <button class="icon" data-act="prev" aria-label="${t.previousMonth}"><ha-icon icon="mdi:chevron-left"></ha-icon></button>
+        <button class="icon" data-act="next" aria-label="${t.nextMonth}" ${last ? 'disabled' : ''}><ha-icon icon="mdi:chevron-right"></ha-icon></button>
+        <button class="icon" data-act="export" aria-label="${t.export}" title="${t.export}" disabled><ha-icon icon="mdi:microsoft-excel"></ha-icon></button>
+        <button class="icon" data-act="add" aria-label="${t.add}" title="${t.add}"><ha-icon icon="mdi:plus"></ha-icon></button>
       </header>`;
     if (this._error || !this._data) {
-      this._main.innerHTML = `${nav}<p class="empty" role="status">${esc(this._error || 'Wird geladen …')}</p>`;
+      this._main.innerHTML = `${nav}<p class="empty" role="status">${esc(this._error || t.loading)}</p>`;
       return;
     }
     const days = this._days();
     const total = (list, key) => list.reduce((s, d) => s + d[key], 0);
-    const done = days.filter((d) => d.saldo !== null);
+    const done = days.filter((d) => d.delta !== null);
     const month = done.filter((d) => d.inMonth);
-    const saldo = total(month, 'saldo');
+    const delta = total(month, 'delta');
     const net = total(month, 'net');
-    const open = days.some((d) => d.today && d.inMonth && d.saldo === null);
+    const open = days.some((d) => d.today && d.inMonth && d.delta === null);
     const count = (reason) => days.filter((d) => d.inMonth && !d.weekend && d.off === reason).length;
-    const urlaub = count('Urlaub');
-    const krank = count('Krank');
+    const vacation = count('vacation');
+    const sick = count('sick');
     const info = [
-      `Soll ${duration(net - saldo)} h${open ? ', heute noch nicht mitgezählt' : ''}`,
-      urlaub && `${urlaub} ${urlaub === 1 ? 'Urlaubstag' : 'Urlaubstage'}`,
-      krank && `${krank} ${krank === 1 ? 'Krankheitstag' : 'Krankheitstage'}`,
+      t.target(duration(net - delta)) + (open ? t.notCounted : ''),
+      vacation && t.vacationDays(vacation),
+      sick && t.sickDays(sick),
     ].filter(Boolean).join(' · ');
 
     const weeks = new Map();
@@ -381,50 +475,52 @@ class WorktimeCard extends HTMLElement {
       weeks.get(key).push(d);
     }
     const list = [...weeks.values()].map((week) => {
-      const counted = week.filter((d) => d.saldo !== null);
+      const counted = week.filter((d) => d.delta !== null);
       const sums = counted.length
-        ? `<span class="net">${duration(total(counted, 'net'))} h</span>${this._saldo(total(counted, 'saldo'))}` : '';
-      return `<section><div class="week"><span class="grow">Woche ${isoWeek(week[0].date)}</span>${sums}</div>${week.map((d) => this._row(d)).join('')}</section>`;
+        ? `<span class="net">${duration(total(counted, 'net'))} h</span>${this._delta(total(counted, 'delta'))}` : '';
+      return `<section><div class="week"><span class="grow">${t.week} ${isoWeek(week[0].date)}</span>${sums}</div>${week.map((d) => this._row(d)).join('')}</section>`;
     }).join('');
     this._main.innerHTML = `${nav}
-      <div class="month"><span class="grow">Gesamter Monat<small>${info}</small></span>
-        <span class="net">${duration(net)} h</span>${this._saldo(saldo)}</div>
-      ${days.length ? list : '<p class="empty">In diesem Monat gibt es keine Einträge.</p>'}`;
+      <div class="month"><span class="grow">${t.month}<small>${info}</small></span>
+        <span class="net">${duration(net)} h</span>${this._delta(delta)}</div>
+      ${days.length ? list : `<p class="empty">${t.noEntries}</p>`}`;
     this._main.querySelector('[data-act=export]').disabled = !days.some((d) => d.inMonth);
   }
 
-  /** Zeitleiste des heutigen Tages, unabhängig vom angezeigten Monat. */
+  /** Timeline of today, regardless of the month shown. */
   _today() {
     const { states } = this._hass;
     const c = this._config;
     const now = new Date();
+    const t = this._t;
     const at = (seconds) => new Date(seconds * 1000);
-    const { bloecke = [], pausen = [], soll_ende: goalTime } = states[c.today_entity]?.attributes || {};
-    const blocks = (bloecke || [])
-      .filter((b) => isoDay(at(b.von)) === isoDay(now))
-      .map((b) => ({ location: b.ort, start: at(b.von), end: b.bis === null ? now : at(b.bis), running: b.bis === null }))
+    const goalTime = this._attr(c.today_entity, 'target_end');
+    const blocks = this._recordedToday()
+      .filter((b) => isoDay(b.start) === isoDay(now))
       .sort((a, b) => a.start - b.start);
     if (!blocks.length) return '';
     const total = states[c.today_total_entity];
     const net = Math.round(Number(total?.state || 0) * 60);
     const balance = Number(states[c.today_balance_entity]?.state);
     const known = Number.isFinite(balance);
-    const saldo = known ? Math.round(balance * 60) : 0;
+    const delta = known ? Math.round(balance * 60) : 0;
     const target = known ? Math.round((Number(total?.state || 0) - balance) * 60) : 0;
     const running = blocks.some((b) => b.running);
     const goal = running && goalTime ? at(goalTime) : null;
 
-    // Überstunden sind die zuletzt gearbeiteten Minuten über dem Soll.
+    // Overtime is the last minutes worked beyond the target.
     const segments = [];
-    let over = Math.max(0, saldo) * 60000;
+    let over = Math.max(0, delta) * 60000;
     for (const b of [...blocks].reverse()) {
       const split = new Date(Math.max(b.start, b.end - over));
       over -= b.end - split;
-      if (split < b.end) segments.unshift({ kind: 'over', label: `Überstunden, ${b.location}`, from: split, to: b.end });
+      if (split < b.end) segments.unshift({ kind: 'over', label: `${t.overtime}, ${b.location}`, from: split, to: b.end });
       if (split > b.start) segments.unshift({ kind: 'work', label: b.location, from: b.start, to: split });
     }
-    for (const p of pausen || []) segments.push({ kind: 'pause', label: 'Pause', from: at(p.von), to: at(p.bis) });
-    if (goal > now) segments.push({ kind: 'rest', label: 'Noch bis zum Soll', from: now, to: goal });
+    for (const p of this._attr(c.today_entity, 'breaks') || []) {
+      segments.push({ kind: 'pause', label: t.break, from: at(p[c.attributes.start]), to: at(p[c.attributes.end]) });
+    }
+    if (goal > now) segments.push({ kind: 'rest', label: t.rest, from: now, to: goal });
 
     const from = new Date(blocks[0].start);
     from.setMinutes(0, 0, 0);
@@ -434,57 +530,62 @@ class WorktimeCard extends HTMLElement {
     const hours = Math.round((to - from) / 3600000);
     const step = hours > 6 ? 2 : 1;
     const ticks = Array.from({ length: Math.floor(hours / step) + 1 }, (_, i) => new Date(from.getTime() + i * step * 3600000));
-    const names = { work: 'Arbeit', over: 'Überstunden', pause: 'Pause', rest: 'Noch bis zum Soll' };
+    const names = { work: t.work, over: t.overtime, pause: t.break, rest: t.rest };
     const legend = Object.entries(names).filter(([kind]) => segments.some((g) => g.kind === kind));
 
-    let info = 'Kein Soll';
-    if (Number(total?.attributes?.krank_heute) > 0) info = 'Krank, zählt mit ±0';
+    let info = t.noTarget;
+    if (Number(this._attr(c.today_total_entity, 'sick_today')) > 0) info = t.sickToday;
     else if (!known) info = '';
-    else if (goal) info = `von ${duration(target)} h, Soll erreicht um ${clock(goal)}`;
-    else if (saldo < 0) info = `von ${duration(target)} h`;
-    else if (target > 0) info = `Soll von ${duration(target)} h erreicht`;
-    const end = saldo < 0 ? `<span class="saldo open">noch ${duration(-saldo)} h</span>` : known ? this._saldo(saldo) : '';
+    else if (goal) info = t.of(duration(target)) + t.reachedAt(clock(goal));
+    else if (delta < 0) info = t.of(duration(target));
+    else if (target > 0) info = t.reached(duration(target));
+    const end = delta < 0 ? `<span class="delta open">${t.left(duration(-delta))}</span>` : known ? this._delta(delta) : '';
     return `
       <div class="today">
-        <div class="month"><span class="grow">Heute<small>${info}</small></span><span class="net">${duration(net)} h</span>${end}</div>
-        <div class="bar" role="img" aria-label="${esc(segments.map((g) => `${g.label} ${clock(g.from)} bis ${clock(g.to)}`).join(', '))}">
+        <div class="month"><span class="grow">${t.today}<small>${info}</small></span><span class="net">${duration(net)} h</span>${end}</div>
+        <div class="bar" role="img" aria-label="${esc(segments.map((g) => `${g.label} ${t.range(clock(g.from), clock(g.to))}`).join(', '))}">
           ${segments.map((g) => `<i class="${g.kind}" style="left:${pos(g.from)}%;width:${pos(g.to) - pos(g.from)}%" title="${esc(g.label)} ${clock(g.from)}–${clock(g.to)}"></i>`).join('')}
-          ${now <= to ? `<i class="now" style="left:${pos(now)}%" title="Jetzt ${clock(now)}"></i>` : ''}
+          ${now <= to ? `<i class="now" style="left:${pos(now)}%" title="${t.now} ${clock(now)}"></i>` : ''}
         </div>
-        <div class="axis" aria-hidden="true">${ticks.map((t) => `<span style="left:${pos(t)}%">${t.getHours()}</span>`).join('')}</div>
+        <div class="axis" aria-hidden="true">${ticks.map((d) => `<span style="left:${pos(d)}%">${d.getHours()}</span>`).join('')}</div>
         <div class="legend" aria-hidden="true">${legend.map(([kind, name]) => `<span><i class="${kind}"></i>${name}</span>`).join('')}</div>
       </div>`;
   }
 
-  _saldo(min) {
-    return `<span class="saldo ${min > 0 ? 'plus' : min < 0 ? 'minus' : ''}">${signed(min)} h</span>`;
+  _delta(min) {
+    return `<span class="delta ${min > 0 ? 'plus' : min < 0 ? 'minus' : ''}">${signed(min)} h</span>`;
+  }
+
+  _weekday(date) {
+    return date.toLocaleDateString(this._lang, { weekday: 'short' });
   }
 
   _row(d) {
-    const weekday = WEEKDAYS[d.date.getDay()];
+    const t = this._t;
+    const weekday = this._weekday(d.date);
     const places = [...new Set(d.blocks.map((b) => b.location))];
     const icon = d.blocks.length
       ? this._config.locations[places[0]] || 'mdi:briefcase'
-      : { Urlaub: 'mdi:beach', Krank: 'mdi:emoticon-sick-outline', Feiertag: 'mdi:party-popper', Frei: 'mdi:calendar-blank' }[d.off] || 'mdi:alert-circle-outline';
-    let primary = d.off || 'Keine Zeiten erfasst';
+      : OFF_ICONS[d.off] || 'mdi:alert-circle-outline';
+    let primary = t[d.off] || t.noTimes;
     let secondary = '';
     let end = '';
     if (d.blocks.length) {
       const last = new Date(Math.max(...d.blocks.map((b) => b.end)));
-      primary = `${clock(d.blocks[0].start)} – ${d.running ? 'läuft' : clock(last)}`;
+      primary = `${clock(d.blocks[0].start)} – ${d.running ? t.running : clock(last)}`;
       const parts = [places.map(esc).join(', ')];
-      if (d.off) parts.push(d.off);
-      if (d.breaks.length) parts.push(`Pause ${d.breaks.map((p) => `${clock(p.from)}–${clock(p.to)}`).join(', ')}`);
-      if (d.deducted) parts.push(d.breaks.length ? `${d.deducted} min abgezogen` : `${d.deducted} min Pause`);
+      if (d.off) parts.push(t[d.off]);
+      if (d.breaks.length) parts.push(t.breaks(d.breaks.map((p) => `${clock(p.from)}–${clock(p.to)}`).join(', ')));
+      if (d.deducted) parts.push(d.breaks.length ? t.deducted(d.deducted) : t.deductedBreak(d.deducted));
       secondary = parts.join(' · ');
       end = `<span class="net">${duration(d.net ?? 0)} h</span>`;
     }
-    const goal = this._hass.states[this._config.today_entity]?.attributes?.soll_ende;
-    if (d.saldo !== null) end = `${end || '<span class="net">0:00 h</span>'}${this._saldo(d.saldo)}`;
-    else if (d.running) end += `<span class="saldo open">${goal ? `Soll ${clock(new Date(goal * 1000))}` : ''}</span>`;
+    const goal = this._attr(this._config.today_entity, 'target_end');
+    if (d.delta !== null) end = `${end || '<span class="net">0:00 h</span>'}${this._delta(d.delta)}`;
+    else if (d.running) end += `<span class="delta open">${goal ? t.targetAt(clock(new Date(goal * 1000))) : ''}</span>`;
     return `
       <div class="day${d.inMonth ? '' : ' other'}${d.blocks.length ? '' : ' none'}${d.running ? ' running' : ''}" data-day="${d.day}" role="button" tabindex="0"
-        aria-label="${weekday} ${d.date.getDate()}.${d.date.getMonth() + 1}., ${esc(primary)}, bearbeiten">
+        aria-label="${weekday} ${d.date.getDate()}.${d.date.getMonth() + 1}., ${esc(primary)}, ${t.edit}">
         <span class="date">${weekday}<b>${d.date.getDate()}</b></span>
         <span class="badge"><ha-icon icon="${esc(icon)}"></ha-icon></span>
         <span class="grow">${primary}<small>${secondary}</small></span>
@@ -509,19 +610,20 @@ class WorktimeCard extends HTMLElement {
     }
   }
 
-  /** Speichert den angezeigten Monat als Excel-Datei. Die Summen stimmen mit der Karte überein. */
+  /** Saves the month shown as an Excel file. The totals match the card. */
   _export() {
+    const t = this._t;
     const days = this._days().filter((d) => d.inMonth).reverse();
     const hours = (min) => [min / 1440, CELL.hours];
     const time = (d) => [(d.getHours() * 60 + d.getMinutes()) / 1440, CELL.time];
-    const rows = [XLSX_COLUMNS.map(([name]) => [name, XLSX_TEXT_COLUMNS.includes(name) ? CELL.headText : CELL.head])];
+    const rows = [XLSX_COLUMNS.map(([name]) => [t.columns[name], XLSX_TEXT_COLUMNS.includes(name) ? CELL.headText : CELL.head])];
     for (const d of days) {
       const worked = d.blocks.length > 0;
-      const counted = d.saldo !== null;
+      const counted = d.delta !== null;
       const pause = d.breaks.reduce((sum, p) => sum + (p.to - p.from) / 60000, 0);
       rows.push([
         [isoWeek(d.date), CELL.number],
-        [WEEKDAYS[d.date.getDay()], CELL.number],
+        [this._weekday(d.date), CELL.number],
         [(Date.UTC(d.date.getFullYear(), d.date.getMonth(), d.date.getDate()) - Date.UTC(1904, 0, 1)) / 86400000, CELL.date],
         worked && time(d.blocks[0].start),
         worked && !d.running && time(new Date(Math.max(...d.blocks.map((b) => b.end)))),
@@ -529,10 +631,10 @@ class WorktimeCard extends HTMLElement {
         worked && counted && hours(Math.round(pause)),
         worked && counted && hours(d.deducted),
         counted && hours(d.net),
-        counted && hours(d.net - d.saldo),
-        counted && [d.saldo / 1440, CELL.saldo],
+        counted && hours(d.net - d.delta),
+        counted && [d.delta / 1440, CELL.delta],
         worked && [[...new Set(d.blocks.map((b) => b.location))].join(', '), CELL.text],
-        [counted || !worked ? d.off || (worked ? '' : 'Keine Zeiten erfasst') : [d.off, d.running ? 'läuft, nicht mitgezählt' : 'noch nicht mitgezählt'].filter(Boolean).join(', '), CELL.text],
+        [counted || !worked ? t[d.off] || (worked ? '' : t.noTimes) : [t[d.off], d.running ? t.runningNotCounted : t.notCountedYet].filter(Boolean).join(', '), CELL.text],
       ]);
     }
     const last = rows.length;
@@ -541,26 +643,27 @@ class WorktimeCard extends HTMLElement {
       `SUM(${String.fromCharCode(65 + column)}2:${String.fromCharCode(65 + column)}${last})`,
     ];
     rows.push(XLSX_COLUMNS.map((_, i) => {
-      if (i === 0) return ['Summe', CELL.sumText];
-      if (i === 10) return sum(i, CELL.sumSaldo);
+      if (i === 0) return [t.total, CELL.sumText];
+      if (i === 10) return sum(i, CELL.sumDelta);
       return i >= 6 && i <= 9 ? sum(i, CELL.sumHours) : ['', CELL.sumText];
     }));
     const count = (reason) => days.filter((d) => !d.weekend && d.off === reason).length;
-    rows.push([], [['Urlaubstage', CELL.text], null, [count('Urlaub'), CELL.number]], [['Krankheitstage', CELL.text], null, [count('Krank'), CELL.number]]);
+    rows.push([], [[t.vacationTotal, CELL.text], null, [count('vacation'), CELL.number]], [[t.sickTotal, CELL.text], null, [count('sick'), CELL.number]]);
 
     const link = document.createElement('a');
-    link.href = URL.createObjectURL(workbook(this._month.toLocaleDateString('de-DE', { month: 'long', year: 'numeric' }), rows));
-    link.download = `${this._config.title}_${isoDay(this._month).slice(0, 7)}.xlsx`;
+    link.href = URL.createObjectURL(workbook(this._month.toLocaleDateString(this._lang, { month: 'long', year: 'numeric' }), t.dateFormat, rows));
+    link.download = `${this._config.title || t.title}_${isoDay(this._month).slice(0, 7)}.xlsx`;
     this.shadowRoot.append(link);
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(link.href), 60000);
   }
 
-  /* ---------- Bearbeiten ---------- */
+  /* ---------- Editing ---------- */
 
   async _openEditor(day, pickDate = false, mode = null) {
     if (!day) return;
+    const t = this._t;
     const date = parseDay(day);
     let blocks = [];
     let sick = null;
@@ -579,28 +682,28 @@ class WorktimeCard extends HTMLElement {
     if (day === today) blocks.push(...this._todayBlocks(today));
     blocks.sort((a, b) => a.start - b.start);
     this._edit = { day, blocks, sick, entries: toEntries(blocks) };
-    const heading = date.toLocaleDateString('de-DE', { weekday: 'long', day: 'numeric', month: 'long' });
+    const heading = date.toLocaleDateString(this._lang, { weekday: 'long', day: 'numeric', month: 'long' });
     this._dialog.innerHTML = `
       <form method="dialog">
-        <h2>${pickDate ? 'Nachtragen' : heading}</h2>
-        <div class="tabs"><button type="button" data-act="tab" data-mode="work">Arbeitszeit</button><button type="button" data-act="tab" data-mode="sick">Krank</button></div>
+        <h2>${pickDate ? t.add : heading}</h2>
+        <div class="tabs"><button type="button" data-act="tab" data-mode="work">${t.worktime}</button><button type="button" data-act="tab" data-mode="sick">${t.sick}</button></div>
         <div class="work">
-        ${pickDate ? `<label class="field">Tag<input id="date" type="date" value="${day}" max="${today}"></label>` : ''}
+        ${pickDate ? `<label class="field">${t.day}<input id="date" type="date" value="${day}" max="${today}"></label>` : ''}
         <div class="entries"></div>
-        <button type="button" class="text" data-act="new"><ha-icon icon="mdi:plus"></ha-icon>Weiterer Arbeitsblock</button>
-        <p class="hint">Pausen ab 15 Minuten werden auf die gesetzliche Pause angerechnet.</p>
+        <button type="button" class="text" data-act="new"><ha-icon icon="mdi:plus"></ha-icon>${t.addBlock}</button>
+        <p class="hint">${t.breakHint}</p>
         </div>
         <div class="sick">
           <div class="times">
-            <label class="field">Erster Tag<input id="sick-from" type="date" value="${sick?.from || day}"></label>
-            <label class="field">Letzter Tag<input id="sick-to" type="date" value="${sick?.to || day}"></label>
-            ${sick ? '<button type="button" class="icon" data-act="remove-sick" aria-label="Krankheit löschen" title="Krankheit löschen"><ha-icon icon="mdi:delete"></ha-icon></button>' : ''}
+            <label class="field">${t.firstDay}<input id="sick-from" type="date" value="${sick?.from || day}"></label>
+            <label class="field">${t.lastDay}<input id="sick-to" type="date" value="${sick?.to || day}"></label>
+            ${sick ? `<button type="button" class="icon" data-act="remove-sick" aria-label="${t.deleteSick}" title="${t.deleteSick}"><ha-icon icon="mdi:delete"></ha-icon></button>` : ''}
           </div>
-          <p class="hint">Krankheitstage zählen mit ±0, auch wenn an ihnen gearbeitet wurde.</p>
+          <p class="hint">${t.sickHint}</p>
         </div>
         <p class="error" role="alert"></p>
-        <div class="actions"><button type="button" class="text" data-act="cancel">Abbrechen</button>
-          <button type="button" class="primary" data-act="save">Speichern</button></div>
+        <div class="actions"><button type="button" class="text" data-act="cancel">${t.cancel}</button>
+          <button type="button" class="primary" data-act="save">${t.save}</button></div>
       </form>`;
     this._edit.entries.forEach((entry, i) => this._appendEntry(entry, i));
     if (!blocks.length || pickDate) this._addEntry();
@@ -617,28 +720,30 @@ class WorktimeCard extends HTMLElement {
   }
 
   _appendEntry(entry, i) {
+    const t = this._t;
     const known = Object.keys(this._config.locations);
     const names = known.includes(entry.location) ? known : [entry.location, ...known];
     this._dialog.querySelector('.entries').insertAdjacentHTML('beforeend', `
       <fieldset data-index="${i}">
-        <div class="line"><select aria-label="Arbeitsort" ${entry.running ? 'disabled' : ''}>${names.map((n) => `<option ${n === entry.location ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
-          ${entry.running ? '' : '<button type="button" class="icon" data-act="remove" aria-label="Arbeitsblock löschen" title="Arbeitsblock löschen"><ha-icon icon="mdi:delete"></ha-icon></button>'}</div>
+        <div class="line"><select aria-label="${t.location}" ${entry.running ? 'disabled' : ''}>${names.map((n) => `<option ${n === entry.location ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
+          ${entry.running ? '' : `<button type="button" class="icon" data-act="remove" aria-label="${t.deleteBlock}" title="${t.deleteBlock}"><ha-icon icon="mdi:delete"></ha-icon></button>`}</div>
         <div class="times">
-          <label class="field">Beginn<input type="time" class="from" value="${entry.start ? inputTime(entry.start) : ''}"></label>
-          ${entry.running ? '<span class="field">Ende<span class="runs">läuft noch</span></span>'
-      : `<label class="field">Ende<input type="time" class="to" value="${entry.end ? inputTime(entry.end) : ''}"></label>`}
+          <label class="field">${t.start}<input type="time" class="from" value="${entry.start ? inputTime(entry.start) : ''}"></label>
+          ${entry.running ? `<span class="field">${t.end}<span class="runs">${t.stillRunning}</span></span>`
+      : `<label class="field">${t.end}<input type="time" class="to" value="${entry.end ? inputTime(entry.end) : ''}"></label>`}
         </div>
         <div class="breaks">${entry.breaks.map((p) => this._breakRow(p)).join('')}</div>
-        <button type="button" class="text" data-act="break"><ha-icon icon="mdi:coffee"></ha-icon>Pause hinzufügen</button>
+        <button type="button" class="text" data-act="break"><ha-icon icon="mdi:coffee"></ha-icon>${t.addBreak}</button>
       </fieldset>`);
   }
 
   _breakRow(p) {
+    const t = this._t;
     return `
       <div class="times break">
-        <label class="field">Pause von<input type="time" class="from" value="${p ? inputTime(p.from) : ''}"></label>
-        <label class="field">bis<input type="time" class="to" value="${p ? inputTime(p.to) : ''}"></label>
-        <button type="button" class="icon" data-act="remove-break" aria-label="Pause löschen" title="Pause löschen"><ha-icon icon="mdi:close"></ha-icon></button>
+        <label class="field">${t.breakFrom}<input type="time" class="from" value="${p ? inputTime(p.from) : ''}"></label>
+        <label class="field">${t.breakTo}<input type="time" class="to" value="${p ? inputTime(p.to) : ''}"></label>
+        <button type="button" class="icon" data-act="remove-break" aria-label="${t.deleteBreak}" title="${t.deleteBreak}"><ha-icon icon="mdi:close"></ha-icon></button>
       </div>`;
   }
 
@@ -655,11 +760,11 @@ class WorktimeCard extends HTMLElement {
     if (act === 'new') this._addEntry();
     if (act === 'tab') this._setMode(button.dataset.mode);
     if (act === 'remove-sick') {
-      // Gelöscht wird erst beim Speichern, bis dahin lässt es sich zurücknehmen.
+      // Deleted only on save, until then it can be undone.
       const removed = !this._edit.sickRemoved;
       this._edit.sickRemoved = removed;
       this._dialog.querySelectorAll('.sick input').forEach((el) => { el.disabled = removed; });
-      this._toggleRemove(button, removed, 'Krankheit löschen');
+      this._toggleRemove(button, removed, this._t.deleteSick);
     }
     if (act === 'save') this._save(button);
     if (act === 'break') {
@@ -675,16 +780,16 @@ class WorktimeCard extends HTMLElement {
         row.remove();
         return;
       }
-      // Gelöscht wird erst beim Speichern, bis dahin lässt es sich zurücknehmen.
+      // Deleted only on save, until then it can be undone.
       entry.removed = !entry.removed;
       row.classList.toggle('removed', entry.removed);
       row.querySelectorAll('input, select, button').forEach((el) => { el.disabled = entry.removed && el !== button; });
-      this._toggleRemove(button, entry.removed, 'Arbeitsblock löschen');
+      this._toggleRemove(button, entry.removed, this._t.deleteBlock);
     }
   }
 
   _toggleRemove(button, removed, text) {
-    const label = removed ? 'Löschen zurücknehmen' : text;
+    const label = removed ? this._t.undoDelete : text;
     button.setAttribute('aria-label', label);
     button.title = label;
     button.querySelector('ha-icon').setAttribute('icon', removed ? 'mdi:undo' : 'mdi:delete');
@@ -695,20 +800,20 @@ class WorktimeCard extends HTMLElement {
     if (sickRemoved) return [{ type: 'delete', block: sick }];
     const from = this._dialog.querySelector('#sick-from').value;
     const to = this._dialog.querySelector('#sick-to').value;
-    if (!from || !to) throw new Error('Bitte den ersten und letzten Tag angeben.');
-    if (to < from) throw new Error('Der letzte Tag darf nicht vor dem ersten liegen.');
+    if (!from || !to) throw new Error(this._t.needSickDays);
+    if (to < from) throw new Error(this._t.sickOrder);
     if (sick && sick.from === from && sick.to === to) return [];
     const events = await this._events(this._config.calendar, parseDay(from), addDays(parseDay(to), 1));
     const others = (events || []).filter((e) => this._isSick(e) && e.uid !== sick?.uid).map((e) => this._span(e));
-    if (others.some((e) => e.from <= to && e.to >= from)) throw new Error('Für diesen Zeitraum ist schon Krankheit eingetragen.');
+    if (others.some((e) => e.from <= to && e.to >= from)) throw new Error(this._t.sickOverlap);
     return [{ type: sick ? 'update' : 'create', block: sick, allDay: true, start: from, end: isoDay(addDays(parseDay(to), 1)), location: this._config.sick_title }];
   }
 
-  /** Liest das Formular und liefert die nötigen Änderungen. Wirft bei ungültigen Zeiten. */
+  /** Reads the form and returns the changes needed. Throws on invalid times. */
   _changes() {
     const { entries, day, blocks } = this._edit;
     const now = new Date();
-    // Unveränderte Zeiten behalten ihre Sekunden und bei Blöcken über Mitternacht ihren Tag.
+    // Unchanged times keep their seconds, and their day for blocks past midnight.
     const known = blocks.flatMap((b) => (b.running ? [b.start] : [b.start, b.end]));
     const time = (value) => known.find((k) => inputTime(k) === value) || new Date(`${day}T${value}:00`);
     const upserts = [];
@@ -727,18 +832,18 @@ class WorktimeCard extends HTMLElement {
         .map((p) => [p.querySelector('.from').value, p.querySelector('.to').value])
         .filter(([a, b]) => a || b);
       if (!entry.blocks.length && !from && !to && !pauses.length) return;
-      if (!from || (!entry.running && !to)) throw new Error('Bitte Beginn und Ende angeben.');
-      if (pauses.some(([a, b]) => !a || !b)) throw new Error('Bitte bei jeder Pause Beginn und Ende angeben.');
+      if (!from || (!entry.running && !to)) throw new Error(this._t.needTimes);
+      if (pauses.some(([a, b]) => !a || !b)) throw new Error(this._t.needBreakTimes);
       const start = time(from);
       const end = entry.running ? now : time(to);
-      if (end <= start) throw new Error('Das Ende muss nach dem Beginn liegen.');
-      if (end > now) throw new Error('Zeiten in der Zukunft lassen sich nicht eintragen.');
-      // Pausen teilen den Eintrag in einzelne Blöcke.
+      if (end <= start) throw new Error(this._t.endOrder);
+      if (end > now) throw new Error(this._t.future);
+      // Breaks split the entry into separate blocks.
       const parts = [];
       let begin = start;
       for (const [a, b] of pauses.map((p) => p.map(time)).sort((x, y) => x[0] - y[0])) {
-        if (b <= a) throw new Error('Das Ende einer Pause muss nach ihrem Beginn liegen.');
-        if (a <= begin || b >= end) throw new Error('Pausen müssen innerhalb der Arbeitszeit liegen und dürfen sich nicht überschneiden.');
+        if (b <= a) throw new Error(this._t.breakOrder);
+        if (a <= begin || b >= end) throw new Error(this._t.breakOutside);
         parts.push({ start: begin, end: a });
         begin = b;
       }
@@ -759,8 +864,8 @@ class WorktimeCard extends HTMLElement {
       deletes.push(...saved.slice(parts.length).map((block) => ({ type: 'delete', block })));
     });
     spans.sort((a, b) => a.start - b.start);
-    if (spans.some((s, i) => i && s.start < spans[i - 1].end)) throw new Error('Die Arbeitsblöcke überschneiden sich.');
-    // Erst schreiben, dann löschen: Bricht das Speichern ab, geht keine Zeit verloren.
+    if (spans.some((s, i) => i && s.start < spans[i - 1].end)) throw new Error(this._t.blockOverlap);
+    // Write first, then delete, so no time is lost if saving is interrupted.
     return [...upserts, ...deletes];
   }
 
@@ -787,12 +892,12 @@ class WorktimeCard extends HTMLElement {
       }
       this._dialog.close();
       if (changes.length) {
-        // Stößt die Neuberechnung sofort an. Ohne Adminrechte läuft sie spätestens nach einer Minute.
-        if (this._hass.user?.is_admin) await this._hass.callApi('POST', 'events/arbeitszeit_aktualisiert', {}).catch(() => {});
+        // Recalculates right away. Only admins may fire events, for others the sensors update on their own schedule.
+        if (this._hass.user?.is_admin) await this._hass.callApi('POST', `events/${this._config.refresh_event}`, {}).catch(() => {});
         await this._load();
       }
     } catch (err) {
-      error.textContent = err.message || 'Speichern hat nicht geklappt.';
+      error.textContent = err.message || this._t.saveFailed;
     }
     button.disabled = false;
   }
@@ -841,9 +946,9 @@ h1 { flex:1; margin:0; font-size:var(--ha-card-header-font-size,24px); line-heig
   color:var(--tone); background:color-mix(in srgb, var(--tone) 14%, transparent); --mdc-icon-size:22px; }
 .running .badge { --tone:var(--primary-color); }
 .none .badge { --tone:var(--disabled-text-color,#9e9e9e); }
-.net, .saldo { text-align:right; white-space:nowrap; flex:none; }
+.net, .delta { text-align:right; white-space:nowrap; flex:none; }
 .net { min-width:62px; }
-.saldo { min-width:68px; font-weight:500; }
+.delta { min-width:68px; font-weight:500; }
 .plus { color:color-mix(in srgb, var(--success-color,#43a047) 78%, var(--primary-text-color)); }
 .minus { color:color-mix(in srgb, var(--error-color,#db4437) 88%, var(--primary-text-color)); }
 .open { font-weight:400; color:var(--secondary-text-color); }
@@ -854,7 +959,7 @@ h1 { flex:1; margin:0; font-size:var(--ha-card-header-font-size,24px); line-heig
   h1 { font-size:20px; }
   header .icon { width:40px; }
   .date { margin-right:4px; }
-  .net { min-width:58px; } .saldo { min-width:64px; }
+  .net { min-width:58px; } .delta { min-width:64px; }
 }
 dialog { background:var(--ha-dialog-surface-background,var(--ha-card-background,var(--card-background-color,#fff))); border:0; border-radius:var(--ha-dialog-border-radius,28px);
   padding:24px; width:min(440px, calc(100vw - 32px)); box-sizing:border-box; box-shadow:0 8px 32px rgba(0,0,0,.3); }
@@ -888,4 +993,4 @@ fieldset .text { margin:8px 0 -4px -8px; }
 
 if (!customElements.get('worktime-card')) customElements.define('worktime-card', WorktimeCard);
 window.customCards = window.customCards || [];
-window.customCards.push({ type: 'worktime-card', name: 'Worktime Card', description: `Arbeitszeiten mit Plus und Minus je Tag, Woche und Monat (v${VERSION})` });
+window.customCards.push({ type: 'worktime-card', name: 'Worktime Card', description: `Working hours with daily, weekly and monthly balance (v${VERSION})` });
