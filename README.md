@@ -3,6 +3,7 @@
 Karte für Home Assistant, die Arbeitszeiten aus einem Kalender anzeigt und bearbeitbar macht.
 
 - Beginn, Ende, Pausen und Arbeitszeit für jeden Tag
+- Zeitleiste für heute mit Arbeit, Pausen, Rest bis zum Soll und Überstunden
 - Plus und Minus je Tag, Woche und Monat
 - Beginn, Ende und Pausen korrigieren, Zeiten nachtragen und löschen
 - Urlaub aus Kalendern anzeigen, Krankheitstage eintragen, ändern und löschen
@@ -31,8 +32,9 @@ absence_calendars:
 | `locations` | Homeoffice, Büro | Arbeitsorte mit Symbol |
 | `balance_entity` | `sensor.arbeitszeit_tagessaldo` | Attribut `tage`: Liste aus `[Datum, Plus/Minus in Minuten, Arbeitszeit in Minuten]` |
 | `target_entity` | `sensor.arbeitszeit_soll_monat` | Attribut `solltage`: Liste der Tage mit Sollarbeitszeit |
-| `today_entity` | `sensor.arbeitszeit_tagesverlauf` | Attribute `bloecke` (`ort`, `von`, `bis`) und `soll_ende`, jeweils als Unix-Zeit. Ein laufender Block hat `bis: null`. |
-| `today_total_entity` | `sensor.arbeitszeit_auswertung` | Arbeitszeit heute in Stunden |
+| `today_entity` | `sensor.arbeitszeit_tagesverlauf` | Attribute `bloecke` (`ort`, `von`, `bis`), `pausen` (`von`, `bis`) und `soll_ende`, jeweils als Unix-Zeit. Ein laufender Block hat `bis: null`. |
+| `today_total_entity` | `sensor.arbeitszeit_auswertung` | Arbeitszeit heute in Stunden. Optionales Attribut `krank_heute`: davon an einem Krankheitstag gearbeitet |
+| `today_balance_entity` | `sensor.arbeitszeit_saldo_heute` | Plus/Minus heute in Stunden, für die Zeitleiste |
 | `running_start_entity` | `input_datetime.arbeitsblock_beginn` | Beginn des laufenden Blocks |
 | `workday_calendar` | `calendar.workday_sensor_kalender` | Kalender der Arbeitstage, um Feiertage zu erkennen |
 | `absence_calendars` | leer | Kalender mit Urlaubseinträgen |

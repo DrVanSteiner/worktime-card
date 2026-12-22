@@ -1,5 +1,5 @@
 /* Worktime Card: Arbeitszeiten in Home Assistant anzeigen und bearbeiten */
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 
 const DEFAULTS = {
   title: 'Arbeitszeit',
@@ -8,6 +8,7 @@ const DEFAULTS = {
   target_entity: 'sensor.arbeitszeit_soll_monat',
   today_entity: 'sensor.arbeitszeit_tagesverlauf',
   today_total_entity: 'sensor.arbeitszeit_auswertung',
+  today_balance_entity: 'sensor.arbeitszeit_saldo_heute',
   running_start_entity: 'input_datetime.arbeitsblock_beginn',
   workday_calendar: 'calendar.workday_sensor_kalender',
   absence_calendars: [],
@@ -203,7 +204,7 @@ class WorktimeCard extends HTMLElement {
     const changed = (id) => old.states[id] !== hass.states[id];
     // Ein beendeter oder korrigierter Block ändert den Tagessaldo, dann neu laden.
     if (changed(c.balance_entity) || changed(c.calendar)) this._load();
-    else if ([c.target_entity, c.today_entity, c.today_total_entity].some(changed)) this._render();
+    else if ([c.target_entity, c.today_entity, c.today_total_entity, c.today_balance_entity].some(changed)) this._render();
   }
 
   getCardSize() {
@@ -345,7 +346,7 @@ class WorktimeCard extends HTMLElement {
     const now = new Date();
     // Kommende Monate zeigen bereits eingetragene Abwesenheiten.
     const last = this._month >= new Date(now.getFullYear() + 1, now.getMonth(), 1);
-    const nav = `
+    const nav = `${this._today()}
       <header>
         <h1>${title}</h1>
         <button class="icon" data-act="prev" aria-label="Vorheriger Monat"><ha-icon icon="mdi:chevron-left"></ha-icon></button>
@@ -390,6 +391,69 @@ class WorktimeCard extends HTMLElement {
         <span class="net">${duration(net)} h</span>${this._saldo(saldo)}</div>
       ${days.length ? list : '<p class="empty">In diesem Monat gibt es keine Einträge.</p>'}`;
     this._main.querySelector('[data-act=export]').disabled = !days.some((d) => d.inMonth);
+  }
+
+  /** Zeitleiste des heutigen Tages, unabhängig vom angezeigten Monat. */
+  _today() {
+    const { states } = this._hass;
+    const c = this._config;
+    const now = new Date();
+    const at = (seconds) => new Date(seconds * 1000);
+    const { bloecke = [], pausen = [], soll_ende: goalTime } = states[c.today_entity]?.attributes || {};
+    const blocks = (bloecke || [])
+      .filter((b) => isoDay(at(b.von)) === isoDay(now))
+      .map((b) => ({ location: b.ort, start: at(b.von), end: b.bis === null ? now : at(b.bis), running: b.bis === null }))
+      .sort((a, b) => a.start - b.start);
+    if (!blocks.length) return '';
+    const total = states[c.today_total_entity];
+    const net = Math.round(Number(total?.state || 0) * 60);
+    const balance = Number(states[c.today_balance_entity]?.state);
+    const known = Number.isFinite(balance);
+    const saldo = known ? Math.round(balance * 60) : 0;
+    const target = known ? Math.round((Number(total?.state || 0) - balance) * 60) : 0;
+    const running = blocks.some((b) => b.running);
+    const goal = running && goalTime ? at(goalTime) : null;
+
+    // Überstunden sind die zuletzt gearbeiteten Minuten über dem Soll.
+    const segments = [];
+    let over = Math.max(0, saldo) * 60000;
+    for (const b of [...blocks].reverse()) {
+      const split = new Date(Math.max(b.start, b.end - over));
+      over -= b.end - split;
+      if (split < b.end) segments.unshift({ kind: 'over', label: `Überstunden, ${b.location}`, from: split, to: b.end });
+      if (split > b.start) segments.unshift({ kind: 'work', label: b.location, from: b.start, to: split });
+    }
+    for (const p of pausen || []) segments.push({ kind: 'pause', label: 'Pause', from: at(p.von), to: at(p.bis) });
+    if (goal > now) segments.push({ kind: 'rest', label: 'Noch bis zum Soll', from: now, to: goal });
+
+    const from = new Date(blocks[0].start);
+    from.setMinutes(0, 0, 0);
+    const to = new Date(Math.max(...segments.map((g) => g.to)));
+    to.setMinutes(to.getMinutes() ? 60 : 0, 0, 0);
+    const pos = (d) => ((d - from) / (to - from)) * 100;
+    const hours = Math.round((to - from) / 3600000);
+    const step = hours > 6 ? 2 : 1;
+    const ticks = Array.from({ length: Math.floor(hours / step) + 1 }, (_, i) => new Date(from.getTime() + i * step * 3600000));
+    const names = { work: 'Arbeit', over: 'Überstunden', pause: 'Pause', rest: 'Noch bis zum Soll' };
+    const legend = Object.entries(names).filter(([kind]) => segments.some((g) => g.kind === kind));
+
+    let info = 'Kein Soll';
+    if (Number(total?.attributes?.krank_heute) > 0) info = 'Krank, zählt mit ±0';
+    else if (!known) info = '';
+    else if (goal) info = `von ${duration(target)} h, Soll erreicht um ${clock(goal)}`;
+    else if (saldo < 0) info = `von ${duration(target)} h`;
+    else if (target > 0) info = `Soll von ${duration(target)} h erreicht`;
+    const end = saldo < 0 ? `<span class="saldo open">noch ${duration(-saldo)} h</span>` : known ? this._saldo(saldo) : '';
+    return `
+      <div class="today">
+        <div class="month"><span class="grow">Heute<small>${info}</small></span><span class="net">${duration(net)} h</span>${end}</div>
+        <div class="bar" role="img" aria-label="${esc(segments.map((g) => `${g.label} ${clock(g.from)} bis ${clock(g.to)}`).join(', '))}">
+          ${segments.map((g) => `<i class="${g.kind}" style="left:${pos(g.from)}%;width:${pos(g.to) - pos(g.from)}%" title="${esc(g.label)} ${clock(g.from)}–${clock(g.to)}"></i>`).join('')}
+          ${now <= to ? `<i class="now" style="left:${pos(now)}%" title="Jetzt ${clock(now)}"></i>` : ''}
+        </div>
+        <div class="axis" aria-hidden="true">${ticks.map((t) => `<span style="left:${pos(t)}%">${t.getHours()}</span>`).join('')}</div>
+        <div class="legend" aria-hidden="true">${legend.map(([kind, name]) => `<span><i class="${kind}"></i>${name}</span>`).join('')}</div>
+      </div>`;
   }
 
   _saldo(min) {
@@ -748,6 +812,22 @@ header { display:flex; align-items:center; padding:8px 8px 0 16px; }
 h1 { flex:1; margin:0; font-size:var(--ha-card-header-font-size,24px); line-height:44px; font-weight:400; color:var(--ha-card-header-color,var(--primary-text-color)); }
 .month, .week, .day { display:flex; align-items:center; gap:16px; padding:0 16px; }
 .month { padding-top:12px; padding-bottom:16px; font-size:var(--ha-font-size-l,16px); font-weight:500; }
+.today { padding-bottom:12px; border-bottom:1px solid var(--divider-color); }
+.today .month { padding-bottom:12px; }
+.bar { position:relative; height:20px; margin:0 24px; border-radius:4px; background:color-mix(in srgb, var(--primary-text-color) 5%, transparent); }
+.bar i { position:absolute; top:0; bottom:0; box-sizing:border-box; border-radius:4px; }
+.bar i:not(.now) { box-shadow:0 0 0 1px var(--ha-card-background,var(--card-background-color,#fff)); }
+.work { background:var(--worktime-work-color,#187a3a); }
+.over { background:var(--worktime-overtime-color,#f07800); }
+.pause { background:repeating-linear-gradient(135deg, color-mix(in srgb, var(--primary-text-color) 38%, transparent) 0 2px, transparent 2px 6px); }
+.rest { background:color-mix(in srgb, var(--worktime-work-color,#187a3a) 24%, transparent); }
+:host([dark]) .rest { background:color-mix(in srgb, var(--worktime-work-color,#187a3a) 48%, transparent); }
+.bar .now { width:2px; margin-left:-1px; top:-4px; bottom:-4px; background:var(--primary-text-color); }
+.axis { position:relative; height:16px; margin:6px 24px 0; font-size:12px; line-height:16px; color:var(--secondary-text-color); }
+.axis span { position:absolute; transform:translateX(-50%); }
+.legend { display:flex; flex-wrap:wrap; gap:4px 16px; padding:8px 16px 0; font-size:12px; line-height:16px; color:var(--secondary-text-color); }
+.legend span { display:inline-flex; align-items:center; gap:6px; }
+.legend i { width:12px; height:12px; border-radius:3px; }
 .week { min-height:40px; font-weight:500; background:color-mix(in srgb, var(--primary-text-color) 4%, transparent); }
 .grow { flex:1; min-width:0; }
 .day { min-height:56px; cursor:pointer; box-sizing:border-box; padding-top:6px; padding-bottom:6px; }
