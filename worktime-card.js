@@ -1,0 +1,587 @@
+/* Worktime Card: Arbeitszeiten in Home Assistant anzeigen und bearbeiten */
+const VERSION = '0.2.0';
+
+const DEFAULTS = {
+  title: 'Arbeitszeit',
+  calendar: 'calendar.arbeitszeit',
+  balance_entity: 'sensor.arbeitszeit_tagessaldo',
+  target_entity: 'sensor.arbeitszeit_soll_monat',
+  today_entity: 'sensor.arbeitszeit_tagesverlauf',
+  today_total_entity: 'sensor.arbeitszeit_auswertung',
+  running_start_entity: 'input_datetime.arbeitsblock_beginn',
+  workday_calendar: 'calendar.workday_sensor_kalender',
+  absence_calendars: [],
+  absence_match: ['urlaub'],
+  locations: {
+    Homeoffice: 'mdi:home-account',
+    Büro: 'mdi:office-building',
+  },
+};
+
+const WEEKDAYS = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
+const MIN_BREAK_MS = 15 * 60000;
+
+const pad = (n) => String(n).padStart(2, '0');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const isoDay = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const parseDay = (s) => new Date(`${s}T00:00:00`);
+const clock = (d) => `${d.getHours()}:${pad(d.getMinutes())}`;
+const inputTime = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const duration = (min) => `${Math.floor(min / 60)}:${pad(min % 60)}`;
+const signed = (min) => `${min > 0 ? '+' : min < 0 ? '−' : ''}${duration(Math.abs(min))}`;
+const addDays = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+const monday = (d) => addDays(d, -((d.getDay() + 6) % 7));
+
+function isoWeek(date) {
+  const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+  return Math.ceil(((d - Date.UTC(d.getUTCFullYear(), 0, 1)) / 86400000 + 1) / 7);
+}
+
+/** Bruttozeit und genommene Pausen eines Tages, Überschneidungen zählen nur einmal. */
+function summarize(blocks) {
+  let gross = 0;
+  const breaks = [];
+  let until = null;
+  for (const b of [...blocks].sort((x, y) => x.start - y.start)) {
+    if (until !== null && b.start - until >= MIN_BREAK_MS) breaks.push({ from: new Date(until), to: b.start });
+    gross += Math.max(0, b.end - Math.max(b.start, until ?? b.start));
+    until = Math.max(until ?? 0, b.end);
+  }
+  return { gross: Math.round(gross / 60000), breaks };
+}
+
+/**
+ * Fasst aufeinanderfolgende Blöcke am selben Ort zu einem Eintrag zusammen.
+ * Die Lücken dazwischen sind die Pausen dieses Eintrags.
+ */
+function toEntries(blocks) {
+  const entries = [];
+  for (const b of blocks) {
+    const last = entries.at(-1);
+    if (last && last.location === b.location && b.start >= last.end) {
+      if (inputTime(b.start) !== inputTime(last.end)) last.breaks.push({ from: last.end, to: b.start });
+      last.end = b.end;
+      last.running = b.running;
+      last.blocks.push(b);
+    } else {
+      entries.push({ location: b.location, start: b.start, end: b.end, running: b.running, breaks: [], blocks: [b] });
+    }
+  }
+  return entries;
+}
+
+class WorktimeCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: 'open' });
+    const now = new Date();
+    this._month = new Date(now.getFullYear(), now.getMonth(), 1);
+    this._data = null;
+    this._request = 0;
+    this.shadowRoot.innerHTML = `<style>${STYLE}</style><ha-card><div id="main"></div></ha-card><dialog></dialog>`;
+    this._main = this.shadowRoot.querySelector('#main');
+    this._dialog = this.shadowRoot.querySelector('dialog');
+    this._main.addEventListener('click', (e) => this._onClick(e));
+    this._main.addEventListener('keydown', (e) => {
+      if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.day')) {
+        e.preventDefault();
+        this._openEditor(e.target.dataset.day);
+      }
+    });
+    this._dialog.addEventListener('click', (e) => this._onDialogClick(e));
+    this._dialog.addEventListener('change', (e) => {
+      if (e.target.id === 'date') this._openEditor(e.target.value, true);
+    });
+  }
+
+  setConfig(config) {
+    this._config = { ...DEFAULTS, ...config };
+    if (!Object.keys(this._config.locations || {}).length) {
+      throw new Error('„locations“ muss mindestens einen Arbeitsort enthalten.');
+    }
+    if (this._hass) this._load();
+  }
+
+  set hass(hass) {
+    const old = this._hass;
+    this._hass = hass;
+    this.toggleAttribute('dark', !!hass.themes?.darkMode);
+    if (!this._config) return;
+    const c = this._config;
+    if (!old) {
+      this._load();
+      return;
+    }
+    const changed = (id) => old.states[id] !== hass.states[id];
+    // Ein beendeter oder korrigierter Block ändert den Tagessaldo, dann neu laden.
+    if (changed(c.balance_entity) || changed(c.calendar)) this._load();
+    else if ([c.target_entity, c.today_entity, c.today_total_entity].some(changed)) this._render();
+  }
+
+  getCardSize() {
+    return 10;
+  }
+
+  getGridOptions() {
+    return { columns: 'full', min_columns: 9 };
+  }
+
+  static getStubConfig() {
+    return { calendar: DEFAULTS.calendar };
+  }
+
+  async _events(entity, start, end) {
+    if (!entity || !this._hass.states[entity]) return null;
+    const query = `start=${encodeURIComponent(start.toISOString())}&end=${encodeURIComponent(end.toISOString())}`;
+    return this._hass.callApi('GET', `calendars/${entity}?${query}`);
+  }
+
+  async _load() {
+    const request = ++this._request;
+    const c = this._config;
+    const [start, end] = this._range();
+    try {
+      const [work, workdays, ...absences] = await Promise.all([
+        this._events(c.calendar, start, end),
+        this._events(c.workday_calendar, start, end),
+        ...c.absence_calendars.map((id) => this._events(id, start, end)),
+      ]);
+      if (request !== this._request) return;
+      if (!work) throw new Error(`${c.calendar} wurde nicht gefunden.`);
+      const blocks = work
+        .filter((e) => e.start.dateTime)
+        .map((e) => ({
+          uid: e.uid,
+          location: e.summary,
+          description: e.description,
+          start: new Date(e.start.dateTime),
+          end: new Date(e.end.dateTime),
+        }));
+      const absent = absences
+        .flatMap((list) => list || [])
+        .filter((e) => c.absence_match.every((w) => (e.summary || '').toLowerCase().includes(w.toLowerCase())))
+        .map((e) => ({
+          from: e.start.date || e.start.dateTime.slice(0, 10),
+          // Das Ende ganztägiger Einträge ist der Folgetag.
+          to: e.end.date ? isoDay(addDays(parseDay(e.end.date), -1)) : e.end.dateTime.slice(0, 10),
+        }));
+      const workdaySet = workdays && new Set(workdays.map((e) => (e.start.date || e.start.dateTime).slice(0, 10)));
+      this._data = { blocks, absent, workdays: workdaySet };
+      this._error = null;
+    } catch (err) {
+      if (request !== this._request) return;
+      this._error = err.message || 'Der Kalender konnte nicht geladen werden.';
+    }
+    this._render();
+  }
+
+  _todayBlocks(today) {
+    const list = this._hass.states[this._config.today_entity]?.attributes?.bloecke || [];
+    return list
+      .filter((b) => b.bis === null && isoDay(new Date(b.von * 1000)) === today)
+      .map((b) => ({ location: b.ort, start: new Date(b.von * 1000), end: new Date(), running: true }));
+  }
+
+  /** Angezeigt werden ganze Wochen, auch wenn sie in den Nachbarmonat reichen. */
+  _range() {
+    const m = this._month;
+    return [monday(m), addDays(monday(new Date(m.getFullYear(), m.getMonth() + 1, 0)), 7)];
+  }
+
+  /** Alle anzuzeigenden Tage, neuester zuerst. */
+  _days() {
+    const { states } = this._hass;
+    const c = this._config;
+    const today = isoDay(new Date());
+    const balance = new Map((states[c.balance_entity]?.attributes?.tage || []).map((t) => [t[0], t]));
+    const targets = new Set(states[c.target_entity]?.attributes?.solltage || []);
+    const first = [...targets, ...balance.keys()].sort()[0] || today;
+    const [start, end] = this._range();
+    const days = [];
+    for (let d = start; d < end; d = addDays(d, 1)) {
+      const day = isoDay(d);
+      if (day > today) break;
+      const blocks = this._data.blocks.filter((b) => isoDay(b.start) === day);
+      if (day === today) blocks.push(...this._todayBlocks(today));
+      blocks.sort((a, b) => a.start - b.start);
+      const weekend = d.getDay() % 6 === 0;
+      if (!blocks.length && (weekend || day < first)) continue;
+      const { gross, breaks } = summarize(blocks);
+      const entry = balance.get(day);
+      let net = entry ? entry[2] : null;
+      if (day === today && net === null) {
+        net = Math.round(Number(states[c.today_total_entity]?.state || 0) * 60);
+      }
+      let off = null;
+      if (!blocks.length && !targets.has(day)) {
+        if (this._data.absent.some((a) => a.from <= day && day <= a.to)) off = 'Urlaub';
+        else if (this._data.workdays && !this._data.workdays.has(day)) off = 'Feiertag';
+        else off = 'Frei';
+      }
+      const running = blocks.some((b) => b.running);
+      days.push({
+        day, date: d, blocks, running, net, off, breaks,
+        today: day === today,
+        inMonth: d.getMonth() === this._month.getMonth(),
+        // Beim laufenden Tag weichen Brutto und Netto nur durch Rundung ab, solange keine Pflichtpause fällig ist.
+        deducted: net === null || (running && gross <= 360) ? 0 : Math.max(0, gross - net),
+        saldo: entry ? entry[1] : null,
+      });
+    }
+    return days.reverse();
+  }
+
+  _render() {
+    if (!this._config || !this._hass) return;
+    const title = this._month.toLocaleDateString('de-DE', { month: 'long', year: 'numeric' });
+    const now = new Date();
+    const current = this._month.getFullYear() === now.getFullYear() && this._month.getMonth() === now.getMonth();
+    const nav = `
+      <header>
+        <h1>${title}</h1>
+        <button class="icon" data-act="prev" aria-label="Vorheriger Monat"><ha-icon icon="mdi:chevron-left"></ha-icon></button>
+        <button class="icon" data-act="next" aria-label="Nächster Monat" ${current ? 'disabled' : ''}><ha-icon icon="mdi:chevron-right"></ha-icon></button>
+        <button class="icon" data-act="add" aria-label="Zeit nachtragen" title="Zeit nachtragen"><ha-icon icon="mdi:plus"></ha-icon></button>
+      </header>`;
+    if (this._error || !this._data) {
+      this._main.innerHTML = `${nav}<p class="empty" role="status">${esc(this._error || 'Wird geladen …')}</p>`;
+      return;
+    }
+    const days = this._days();
+    const total = (list, key) => list.reduce((s, d) => s + d[key], 0);
+    const done = days.filter((d) => d.saldo !== null);
+    const month = done.filter((d) => d.inMonth);
+    const saldo = total(month, 'saldo');
+    const net = total(month, 'net');
+    const open = days.some((d) => d.today && d.saldo === null);
+
+    const weeks = new Map();
+    for (const d of days) {
+      const key = isoDay(monday(d.date));
+      if (!weeks.has(key)) weeks.set(key, []);
+      weeks.get(key).push(d);
+    }
+    const list = [...weeks.values()].map((week) => {
+      const counted = week.filter((d) => d.saldo !== null);
+      const sums = counted.length
+        ? `<span class="net">${duration(total(counted, 'net'))} h</span>${this._saldo(total(counted, 'saldo'))}` : '';
+      return `<section><div class="week"><span class="grow">Woche ${isoWeek(week[0].date)}</span>${sums}</div>${week.map((d) => this._row(d)).join('')}</section>`;
+    }).join('');
+    this._main.innerHTML = `${nav}
+      <div class="month"><span class="grow">Gesamter Monat<small>Soll ${duration(net - saldo)} h${open ? ', heute noch nicht mitgezählt' : ''}</small></span>
+        <span class="net">${duration(net)} h</span>${this._saldo(saldo)}</div>
+      ${days.length ? list : '<p class="empty">In diesem Monat gibt es keine Einträge.</p>'}`;
+  }
+
+  _saldo(min) {
+    return `<span class="saldo ${min > 0 ? 'plus' : min < 0 ? 'minus' : ''}">${signed(min)} h</span>`;
+  }
+
+  _row(d) {
+    const weekday = WEEKDAYS[d.date.getDay()];
+    const places = [...new Set(d.blocks.map((b) => b.location))];
+    const icon = d.blocks.length
+      ? this._config.locations[places[0]] || 'mdi:briefcase'
+      : { Urlaub: 'mdi:beach', Feiertag: 'mdi:party-popper', Frei: 'mdi:calendar-blank' }[d.off] || 'mdi:alert-circle-outline';
+    let primary = d.off || 'Keine Zeiten erfasst';
+    let secondary = '';
+    let end = '';
+    if (d.blocks.length) {
+      const last = new Date(Math.max(...d.blocks.map((b) => b.end)));
+      primary = `${clock(d.blocks[0].start)} – ${d.running ? 'läuft' : clock(last)}`;
+      const parts = [places.map(esc).join(', ')];
+      if (d.breaks.length) parts.push(`Pause ${d.breaks.map((p) => `${clock(p.from)}–${clock(p.to)}`).join(', ')}`);
+      if (d.deducted) parts.push(d.breaks.length ? `${d.deducted} min abgezogen` : `${d.deducted} min Pause`);
+      secondary = parts.join(' · ');
+      end = `<span class="net">${duration(d.net ?? 0)} h</span>`;
+    }
+    const goal = this._hass.states[this._config.today_entity]?.attributes?.soll_ende;
+    if (d.saldo !== null) end = `${end || '<span class="net">0:00 h</span>'}${this._saldo(d.saldo)}`;
+    else if (d.running) end += `<span class="saldo open">${goal ? `Soll ${clock(new Date(goal * 1000))}` : ''}</span>`;
+    return `
+      <div class="day${d.inMonth ? '' : ' other'}${d.blocks.length ? '' : ' none'}${d.running ? ' running' : ''}" data-day="${d.day}" role="button" tabindex="0"
+        aria-label="${weekday} ${d.date.getDate()}.${d.date.getMonth() + 1}., ${esc(primary)}, bearbeiten">
+        <span class="date">${weekday}<b>${d.date.getDate()}</b></span>
+        <span class="badge"><ha-icon icon="${esc(icon)}"></ha-icon></span>
+        <span class="grow">${primary}<small>${secondary}</small></span>
+        ${end}
+      </div>`;
+  }
+
+  _onClick(e) {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (act === 'prev' || act === 'next') {
+      this._month = new Date(this._month.getFullYear(), this._month.getMonth() + (act === 'next' ? 1 : -1), 1);
+      this._data = null;
+      this._render();
+      this._load();
+    } else if (act === 'add') {
+      this._openEditor(isoDay(new Date()), true);
+    } else {
+      const day = e.target.closest('.day')?.dataset.day;
+      if (day) this._openEditor(day);
+    }
+  }
+
+  /* ---------- Bearbeiten ---------- */
+
+  async _openEditor(day, pickDate = false) {
+    if (!day) return;
+    const date = parseDay(day);
+    let blocks = [];
+    try {
+      const events = await this._events(this._config.calendar, date, addDays(date, 1));
+      blocks = (events || [])
+        .filter((e) => e.start.dateTime && isoDay(new Date(e.start.dateTime)) === day)
+        .map((e) => ({ uid: e.uid, location: e.summary, description: e.description, start: new Date(e.start.dateTime), end: new Date(e.end.dateTime) }));
+    } catch (err) {
+      this._error = err.message;
+      this._render();
+      return;
+    }
+    const today = isoDay(new Date());
+    if (day === today) blocks.push(...this._todayBlocks(today));
+    blocks.sort((a, b) => a.start - b.start);
+    this._edit = { day, blocks, entries: toEntries(blocks) };
+    const heading = date.toLocaleDateString('de-DE', { weekday: 'long', day: 'numeric', month: 'long' });
+    this._dialog.innerHTML = `
+      <form method="dialog">
+        <h2>${pickDate ? 'Zeit nachtragen' : heading}</h2>
+        ${pickDate ? `<label class="field">Tag<input id="date" type="date" value="${day}" max="${today}"></label>` : ''}
+        <div class="entries"></div>
+        <button type="button" class="text" data-act="new"><ha-icon icon="mdi:plus"></ha-icon>Weiterer Arbeitsblock</button>
+        <p class="hint">Pausen ab 15 Minuten werden auf die gesetzliche Pause angerechnet.</p>
+        <p class="error" role="alert"></p>
+        <div class="actions"><button type="button" class="text" data-act="cancel">Abbrechen</button>
+          <button type="button" class="primary" data-act="save">Speichern</button></div>
+      </form>`;
+    this._edit.entries.forEach((entry, i) => this._appendEntry(entry, i));
+    if (!blocks.length || pickDate) this._addEntry();
+    if (!this._dialog.open) this._dialog.showModal();
+  }
+
+  _appendEntry(entry, i) {
+    const known = Object.keys(this._config.locations);
+    const names = known.includes(entry.location) ? known : [entry.location, ...known];
+    this._dialog.querySelector('.entries').insertAdjacentHTML('beforeend', `
+      <fieldset data-index="${i}">
+        <div class="line"><select aria-label="Arbeitsort" ${entry.running ? 'disabled' : ''}>${names.map((n) => `<option ${n === entry.location ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
+          ${entry.running ? '' : '<button type="button" class="icon" data-act="remove" aria-label="Arbeitsblock löschen" title="Arbeitsblock löschen"><ha-icon icon="mdi:delete"></ha-icon></button>'}</div>
+        <div class="times">
+          <label class="field">Beginn<input type="time" class="from" value="${entry.start ? inputTime(entry.start) : ''}"></label>
+          ${entry.running ? '<span class="field">Ende<span class="runs">läuft noch</span></span>'
+      : `<label class="field">Ende<input type="time" class="to" value="${entry.end ? inputTime(entry.end) : ''}"></label>`}
+        </div>
+        <div class="breaks">${entry.breaks.map((p) => this._breakRow(p)).join('')}</div>
+        <button type="button" class="text" data-act="break"><ha-icon icon="mdi:coffee"></ha-icon>Pause hinzufügen</button>
+      </fieldset>`);
+  }
+
+  _breakRow(p) {
+    return `
+      <div class="times break">
+        <label class="field">Pause von<input type="time" class="from" value="${p ? inputTime(p.from) : ''}"></label>
+        <label class="field">bis<input type="time" class="to" value="${p ? inputTime(p.to) : ''}"></label>
+        <button type="button" class="icon" data-act="remove-break" aria-label="Pause löschen" title="Pause löschen"><ha-icon icon="mdi:close"></ha-icon></button>
+      </div>`;
+  }
+
+  _addEntry() {
+    const entry = { location: Object.keys(this._config.locations)[0], breaks: [], blocks: [] };
+    this._appendEntry(entry, this._edit.entries.push(entry) - 1);
+  }
+
+  _onDialogClick(e) {
+    const button = e.target.closest('[data-act]');
+    if (!button) return;
+    const act = button.dataset.act;
+    if (act === 'cancel') this._dialog.close();
+    if (act === 'new') this._addEntry();
+    if (act === 'save') this._save(button);
+    if (act === 'break') {
+      const list = button.closest('fieldset').querySelector('.breaks');
+      list.insertAdjacentHTML('beforeend', this._breakRow());
+      list.lastElementChild.querySelector('input').focus();
+    }
+    if (act === 'remove-break') button.closest('.break').remove();
+    if (act === 'remove') {
+      const row = button.closest('fieldset');
+      const entry = this._edit.entries[row.dataset.index];
+      if (!entry.blocks.length) {
+        row.remove();
+        return;
+      }
+      // Gelöscht wird erst beim Speichern, bis dahin lässt es sich zurücknehmen.
+      entry.removed = !entry.removed;
+      row.classList.toggle('removed', entry.removed);
+      row.querySelectorAll('input, select, button').forEach((el) => { el.disabled = entry.removed && el !== button; });
+      const label = entry.removed ? 'Löschen zurücknehmen' : 'Arbeitsblock löschen';
+      button.setAttribute('aria-label', label);
+      button.title = label;
+      button.querySelector('ha-icon').setAttribute('icon', entry.removed ? 'mdi:undo' : 'mdi:delete');
+    }
+  }
+
+  /** Liest das Formular und liefert die nötigen Änderungen. Wirft bei ungültigen Zeiten. */
+  _changes() {
+    const { entries, day, blocks } = this._edit;
+    const now = new Date();
+    // Unveränderte Zeiten behalten ihre Sekunden und bei Blöcken über Mitternacht ihren Tag.
+    const known = blocks.flatMap((b) => (b.running ? [b.start] : [b.start, b.end]));
+    const time = (value) => known.find((k) => inputTime(k) === value) || new Date(`${day}T${value}:00`);
+    const upserts = [];
+    const deletes = [];
+    const spans = [];
+    this._dialog.querySelectorAll('fieldset').forEach((row) => {
+      const entry = entries[row.dataset.index];
+      const saved = entry.blocks.filter((b) => !b.running);
+      if (entry.removed) {
+        deletes.push(...saved.map((block) => ({ type: 'delete', block })));
+        return;
+      }
+      const from = row.querySelector('.from').value;
+      const to = row.querySelector('.to:not(.break .to)')?.value;
+      const pauses = [...row.querySelectorAll('.break')]
+        .map((p) => [p.querySelector('.from').value, p.querySelector('.to').value])
+        .filter(([a, b]) => a || b);
+      if (!entry.blocks.length && !from && !to && !pauses.length) return;
+      if (!from || (!entry.running && !to)) throw new Error('Bitte Beginn und Ende angeben.');
+      if (pauses.some(([a, b]) => !a || !b)) throw new Error('Bitte bei jeder Pause Beginn und Ende angeben.');
+      const start = time(from);
+      const end = entry.running ? now : time(to);
+      if (end <= start) throw new Error('Das Ende muss nach dem Beginn liegen.');
+      if (end > now) throw new Error('Zeiten in der Zukunft lassen sich nicht eintragen.');
+      // Pausen teilen den Eintrag in einzelne Blöcke.
+      const parts = [];
+      let begin = start;
+      for (const [a, b] of pauses.map((p) => p.map(time)).sort((x, y) => x[0] - y[0])) {
+        if (b <= a) throw new Error('Das Ende einer Pause muss nach ihrem Beginn liegen.');
+        if (a <= begin || b >= end) throw new Error('Pausen müssen innerhalb der Arbeitszeit liegen und dürfen sich nicht überschneiden.');
+        parts.push({ start: begin, end: a });
+        begin = b;
+      }
+      parts.push({ start: begin, end });
+      spans.push({ start, end });
+      const location = row.querySelector('select').value;
+      if (entry.running) {
+        const { start: runningStart } = parts.pop();
+        if (+runningStart !== +entry.blocks.at(-1).start) upserts.push({ type: 'running', start: runningStart });
+      }
+      parts.forEach((part, i) => {
+        const block = saved[i];
+        if (!block) upserts.unshift({ type: 'create', ...part, location });
+        else if (+block.start !== +part.start || +block.end !== +part.end || block.location !== location) {
+          upserts.unshift({ type: 'update', block, ...part, location });
+        }
+      });
+      deletes.push(...saved.slice(parts.length).map((block) => ({ type: 'delete', block })));
+    });
+    spans.sort((a, b) => a.start - b.start);
+    if (spans.some((s, i) => i && s.start < spans[i - 1].end)) throw new Error('Die Arbeitsblöcke überschneiden sich.');
+    // Erst schreiben, dann löschen: Bricht das Speichern ab, geht keine Zeit verloren.
+    return [...upserts, ...deletes];
+  }
+
+  async _save(button) {
+    const error = this._dialog.querySelector('.error');
+    error.textContent = '';
+    const entity_id = this._config.calendar;
+    const local = (d) => `${isoDay(d)}T${inputTime(d)}:${pad(d.getSeconds())}`;
+    const event = (ch) => {
+      const data = { summary: ch.location, dtstart: local(ch.start), dtend: local(ch.end) };
+      if (ch.block?.description) data.description = ch.block.description;
+      return data;
+    };
+    button.disabled = true;
+    try {
+      const changes = this._changes();
+      for (const ch of changes) {
+        if (ch.type === 'create') await this._hass.callWS({ type: 'calendar/event/create', entity_id, event: event(ch) });
+        if (ch.type === 'update') await this._hass.callWS({ type: 'calendar/event/update', entity_id, uid: ch.block.uid, event: event(ch) });
+        if (ch.type === 'delete') await this._hass.callWS({ type: 'calendar/event/delete', entity_id, uid: ch.block.uid });
+        if (ch.type === 'running') {
+          await this._hass.callService('input_datetime', 'set_datetime', { datetime: local(ch.start).replace('T', ' ') }, { entity_id: this._config.running_start_entity });
+        }
+      }
+      this._dialog.close();
+      if (changes.length) {
+        // Stößt die Neuberechnung sofort an. Ohne Adminrechte läuft sie spätestens nach einer Minute.
+        if (this._hass.user?.is_admin) await this._hass.callApi('POST', 'events/arbeitszeit_aktualisiert', {}).catch(() => {});
+        await this._load();
+      }
+    } catch (err) {
+      error.textContent = err.message || 'Speichern hat nicht geklappt.';
+    }
+    button.disabled = false;
+  }
+}
+
+const STYLE = `
+:host { display:block; }
+ha-card { container-type:inline-size; padding-bottom:8px; overflow:hidden; font-variant-numeric:tabular-nums; }
+ha-card, dialog { color:var(--primary-text-color); font-size:var(--ha-font-size-m,14px); line-height:20px; }
+button { font:inherit; color:inherit; background:none; border:0; cursor:pointer; }
+button:disabled { opacity:.38; cursor:default; }
+button:hover:not(:disabled) { background:color-mix(in srgb, currentColor 8%, transparent); }
+:focus-visible { outline:2px solid var(--primary-color); outline-offset:-2px; }
+small { display:block; font-size:var(--ha-font-size-s,12px); line-height:16px; color:var(--secondary-text-color); font-weight:400; }
+.icon { width:44px; height:44px; padding:0; border-radius:50%; flex:none; color:var(--secondary-text-color); }
+header { display:flex; align-items:center; padding:8px 8px 0 16px; }
+h1 { flex:1; margin:0; font-size:var(--ha-card-header-font-size,24px); line-height:44px; font-weight:400; color:var(--ha-card-header-color,var(--primary-text-color)); }
+.month, .week, .day { display:flex; align-items:center; gap:16px; padding:0 16px; }
+.month { padding-top:12px; padding-bottom:16px; font-size:var(--ha-font-size-l,16px); font-weight:500; }
+.week { min-height:40px; font-weight:500; background:color-mix(in srgb, var(--primary-text-color) 4%, transparent); }
+.grow { flex:1; min-width:0; }
+.day { min-height:56px; cursor:pointer; box-sizing:border-box; padding-top:6px; padding-bottom:6px; }
+.day + .day { border-top:1px solid var(--divider-color); }
+.day:hover { background:color-mix(in srgb, var(--primary-text-color) 4%, transparent); }
+.day.other { opacity:.55; }
+.day.none .grow { color:var(--secondary-text-color); }
+.date { width:24px; flex:none; text-align:center; font-size:12px; line-height:16px; color:var(--secondary-text-color); }
+.date b { display:block; font-size:16px; line-height:20px; font-weight:500; color:var(--primary-text-color); }
+.badge { width:36px; height:36px; border-radius:50%; flex:none; display:grid; place-items:center; --tone:var(--state-icon-color,var(--secondary-text-color));
+  color:var(--tone); background:color-mix(in srgb, var(--tone) 14%, transparent); --mdc-icon-size:22px; }
+.running .badge { --tone:var(--primary-color); }
+.none .badge { --tone:var(--disabled-text-color,#9e9e9e); }
+.net, .saldo { text-align:right; white-space:nowrap; flex:none; }
+.net { min-width:62px; }
+.saldo { min-width:68px; font-weight:500; }
+.plus { color:color-mix(in srgb, var(--success-color,#43a047) 78%, var(--primary-text-color)); }
+.minus { color:color-mix(in srgb, var(--error-color,#db4437) 88%, var(--primary-text-color)); }
+.open { font-weight:400; color:var(--secondary-text-color); }
+.empty { padding:16px; margin:0; color:var(--secondary-text-color); }
+@container (max-width:460px) {
+  .month, .week, .day { gap:10px; }
+  .badge { display:none; }
+  .date { margin-right:4px; }
+  .net { min-width:58px; } .saldo { min-width:64px; }
+}
+dialog { background:var(--ha-dialog-surface-background,var(--ha-card-background,var(--card-background-color,#fff))); border:0; border-radius:var(--ha-dialog-border-radius,28px);
+  padding:24px; width:min(440px, calc(100vw - 32px)); box-sizing:border-box; box-shadow:0 8px 32px rgba(0,0,0,.3); }
+:host([dark]) dialog { color-scheme:dark; }
+dialog::backdrop { background:rgba(0,0,0,.45); }
+h2 { margin:0 0 16px; font-size:22px; line-height:28px; font-weight:400; }
+fieldset { margin:0 0 12px; padding:12px; border:1px solid var(--divider-color); border-radius:var(--ha-card-border-radius,12px); min-width:0; }
+fieldset.removed :is(select, .times, .text) { opacity:.4; text-decoration:line-through; }
+.line, .times { display:flex; gap:8px; align-items:flex-end; }
+.times { margin-top:10px; }
+.break .icon { margin-right:-4px; }
+.field { flex:1; min-width:0; display:block; font-size:12px; line-height:18px; color:var(--secondary-text-color); }
+form > .field { margin-bottom:12px; }
+input, select, .runs { display:block; font:inherit; font-size:16px; color:var(--primary-text-color); background:var(--input-fill-color,rgba(128,128,128,.12)); border:0;
+  border-radius:8px; height:44px; width:100%; min-width:0; padding:0 10px; box-sizing:border-box; }
+.runs { background:none; line-height:44px; padding:0; }
+option { background:var(--card-background-color,#fff); color:var(--primary-text-color); }
+.text { display:inline-flex; align-items:center; gap:8px; min-height:40px; padding:0 12px; border-radius:20px; font-weight:500; color:var(--primary-color); --mdc-icon-size:20px; }
+fieldset .text { margin:8px 0 -4px -8px; }
+.hint { margin:8px 0 0; font-size:12px; line-height:16px; color:var(--secondary-text-color); }
+.error { margin:8px 0; min-height:20px; color:var(--error-color,#db4437); }
+.actions { display:flex; justify-content:flex-end; gap:8px; }
+.primary { min-height:40px; padding:0 20px; border-radius:20px; font-weight:500; background:var(--primary-color); color:var(--text-primary-color,#fff); }
+.primary:hover:not(:disabled) { background:color-mix(in srgb, var(--primary-color) 88%, #000); }
+`;
+
+if (!customElements.get('worktime-card')) customElements.define('worktime-card', WorktimeCard);
+window.customCards = window.customCards || [];
+window.customCards.push({ type: 'worktime-card', name: 'Worktime Card', description: `Arbeitszeiten mit Plus und Minus je Tag, Woche und Monat (v${VERSION})` });
