@@ -1,5 +1,5 @@
 /* Worktime Card: view and edit working hours in Home Assistant */
-const VERSION = '0.6.1';
+const VERSION = '0.6.2';
 
 const DEFAULTS = {
   title: '',
@@ -938,11 +938,11 @@ h1 { flex:1; margin:0; font-size:var(--ha-card-header-font-size,24px); line-heig
 .bar { position:relative; height:20px; margin:0 24px; border-radius:4px; background:color-mix(in srgb, var(--primary-text-color) 5%, transparent); }
 .bar i { position:absolute; top:0; bottom:0; box-sizing:border-box; border-radius:4px; }
 .bar i:not(.now) { box-shadow:0 0 0 1px var(--ha-card-background,var(--card-background-color,#fff)); }
-.work { background:var(--worktime-work-color,#187a3a); }
-.over { background:var(--worktime-overtime-color,#f07800); }
-.pause { background:repeating-linear-gradient(135deg, color-mix(in srgb, var(--primary-text-color) 38%, transparent) 0 2px, transparent 2px 6px); }
-.rest { background:color-mix(in srgb, var(--worktime-work-color,#187a3a) 24%, transparent); }
-:host([dark]) .rest { background:color-mix(in srgb, var(--worktime-work-color,#187a3a) 48%, transparent); }
+i.work { background:var(--worktime-work-color,#187a3a); }
+i.over { background:var(--worktime-overtime-color,#f07800); }
+i.pause { background:repeating-linear-gradient(135deg, color-mix(in srgb, var(--primary-text-color) 38%, transparent) 0 2px, transparent 2px 6px); }
+i.rest { background:color-mix(in srgb, var(--worktime-work-color,#187a3a) 24%, transparent); }
+:host([dark]) i.rest { background:color-mix(in srgb, var(--worktime-work-color,#187a3a) 48%, transparent); }
 .bar .now { width:2px; margin-left:-1px; top:-4px; bottom:-4px; background:var(--primary-text-color); }
 .axis { position:relative; height:16px; margin:6px 24px 0; font-size:12px; line-height:16px; color:var(--secondary-text-color); }
 .axis span { position:absolute; transform:translateX(-50%); }
