@@ -5,6 +5,7 @@ Karte für Home Assistant, die Arbeitszeiten aus einem Kalender anzeigt und bear
 - Beginn, Ende, Pausen und Arbeitszeit für jeden Tag
 - Plus und Minus je Tag, Woche und Monat
 - Beginn, Ende und Pausen korrigieren, Zeiten nachtragen und löschen
+- Urlaub aus Kalendern anzeigen, Krankheitstage eintragen, ändern und löschen
 - Folgt dem Theme von Home Assistant, hell und dunkel
 
 ## Installation
@@ -35,6 +36,12 @@ absence_calendars:
 | `workday_calendar` | `calendar.workday_sensor_kalender` | Kalender der Arbeitstage, um Feiertage zu erkennen |
 | `absence_calendars` | leer | Kalender mit Urlaubseinträgen |
 | `absence_match` | `[urlaub]` | Wörter, die alle im Titel eines Urlaubseintrags stehen müssen |
+| `sick_title` | `Krank` | Titel, unter dem Krankheitstage gespeichert werden |
+| `free_days` | leer | Zusätzliche freie Tage jedes Jahres als `MM-TT`, zum Beispiel `'12-24'` |
+
+## Krankheit
+
+Krankheitstage speichert die Karte als ganztägige Einträge im Kalender aus `calendar`. Sie bleiben damit in Home Assistant. Der Sensor für die Solltage muss diese Einträge berücksichtigen.
 
 ## Pausen
 

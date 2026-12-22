@@ -1,5 +1,5 @@
 /* Worktime Card: Arbeitszeiten in Home Assistant anzeigen und bearbeiten */
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 
 const DEFAULTS = {
   title: 'Arbeitszeit',
@@ -12,6 +12,8 @@ const DEFAULTS = {
   workday_calendar: 'calendar.workday_sensor_kalender',
   absence_calendars: [],
   absence_match: ['urlaub'],
+  sick_title: 'Krank',
+  free_days: [],
   locations: {
     Homeoffice: 'mdi:home-account',
     Büro: 'mdi:office-building',
@@ -91,7 +93,7 @@ class WorktimeCard extends HTMLElement {
     });
     this._dialog.addEventListener('click', (e) => this._onDialogClick(e));
     this._dialog.addEventListener('change', (e) => {
-      if (e.target.id === 'date') this._openEditor(e.target.value, true);
+      if (e.target.id === 'date') this._openEditor(e.target.value, true, 'work');
     });
   }
 
@@ -161,19 +163,43 @@ class WorktimeCard extends HTMLElement {
       const absent = absences
         .flatMap((list) => list || [])
         .filter((e) => c.absence_match.every((w) => (e.summary || '').toLowerCase().includes(w.toLowerCase())))
-        .map((e) => ({
-          from: e.start.date || e.start.dateTime.slice(0, 10),
-          // Das Ende ganztägiger Einträge ist der Folgetag.
-          to: e.end.date ? isoDay(addDays(parseDay(e.end.date), -1)) : e.end.dateTime.slice(0, 10),
-        }));
+        .map((e) => this._span(e));
+      const sick = work.filter((e) => this._isSick(e)).map((e) => this._span(e));
       const workdaySet = workdays && new Set(workdays.map((e) => (e.start.date || e.start.dateTime).slice(0, 10)));
-      this._data = { blocks, absent, workdays: workdaySet };
+      this._data = { blocks, absent, sick, workdays: workdaySet };
       this._error = null;
     } catch (err) {
       if (request !== this._request) return;
       this._error = err.message || 'Der Kalender konnte nicht geladen werden.';
     }
     this._render();
+  }
+
+  /** Krankheit steht als ganztägiger Eintrag im Arbeitszeitkalender. */
+  _isSick(event) {
+    return !!event.start.date && (event.summary || '').toLowerCase().includes(this._config.sick_title.toLowerCase());
+  }
+
+  _span(event) {
+    return {
+      uid: event.uid,
+      description: event.description,
+      from: event.start.date || event.start.dateTime.slice(0, 10),
+      // Das Ende ganztägiger Einträge ist der Folgetag.
+      to: event.end.date ? isoDay(addDays(parseDay(event.end.date), -1)) : event.end.dateTime.slice(0, 10),
+    };
+  }
+
+  /** Grund für einen Tag ohne Soll. Feiertage und freie Tage verbrauchen keinen Urlaub. */
+  _offReason(day) {
+    const { absent, sick, workdays } = this._data;
+    const covers = (list) => list.some((a) => a.from <= day && day <= a.to);
+    const weekend = parseDay(day).getDay() % 6 === 0;
+    if (!weekend && this._config.free_days.includes(day.slice(5))) return 'Frei';
+    if (!weekend && workdays && !workdays.has(day)) return 'Feiertag';
+    if (covers(sick)) return 'Krank';
+    if (!weekend && covers(absent)) return 'Urlaub';
+    return null;
   }
 
   _todayBlocks(today) {
@@ -201,27 +227,23 @@ class WorktimeCard extends HTMLElement {
     const days = [];
     for (let d = start; d < end; d = addDays(d, 1)) {
       const day = isoDay(d);
-      if (day > today) break;
+      const reason = this._offReason(day);
+      if (day > today && !reason) continue;
       const blocks = this._data.blocks.filter((b) => isoDay(b.start) === day);
       if (day === today) blocks.push(...this._todayBlocks(today));
       blocks.sort((a, b) => a.start - b.start);
       const weekend = d.getDay() % 6 === 0;
-      if (!blocks.length && (weekend || day < first)) continue;
+      if (!blocks.length && reason !== 'Krank' && (weekend || day < first)) continue;
       const { gross, breaks } = summarize(blocks);
       const entry = balance.get(day);
       let net = entry ? entry[2] : null;
       if (day === today && net === null) {
         net = Math.round(Number(states[c.today_total_entity]?.state || 0) * 60);
       }
-      let off = null;
-      if (!blocks.length && !targets.has(day)) {
-        if (this._data.absent.some((a) => a.from <= day && day <= a.to)) off = 'Urlaub';
-        else if (this._data.workdays && !this._data.workdays.has(day)) off = 'Feiertag';
-        else off = 'Frei';
-      }
+      const off = reason || (!blocks.length && !targets.has(day) ? 'Frei' : null);
       const running = blocks.some((b) => b.running);
       days.push({
-        day, date: d, blocks, running, net, off, breaks,
+        day, date: d, blocks, running, net, off, breaks, weekend,
         today: day === today,
         inMonth: d.getMonth() === this._month.getMonth(),
         // Beim laufenden Tag weichen Brutto und Netto nur durch Rundung ab, solange keine Pflichtpause fällig ist.
@@ -236,13 +258,14 @@ class WorktimeCard extends HTMLElement {
     if (!this._config || !this._hass) return;
     const title = this._month.toLocaleDateString('de-DE', { month: 'long', year: 'numeric' });
     const now = new Date();
-    const current = this._month.getFullYear() === now.getFullYear() && this._month.getMonth() === now.getMonth();
+    // Kommende Monate zeigen bereits eingetragene Abwesenheiten.
+    const last = this._month >= new Date(now.getFullYear() + 1, now.getMonth(), 1);
     const nav = `
       <header>
         <h1>${title}</h1>
         <button class="icon" data-act="prev" aria-label="Vorheriger Monat"><ha-icon icon="mdi:chevron-left"></ha-icon></button>
-        <button class="icon" data-act="next" aria-label="Nächster Monat" ${current ? 'disabled' : ''}><ha-icon icon="mdi:chevron-right"></ha-icon></button>
-        <button class="icon" data-act="add" aria-label="Zeit nachtragen" title="Zeit nachtragen"><ha-icon icon="mdi:plus"></ha-icon></button>
+        <button class="icon" data-act="next" aria-label="Nächster Monat" ${last ? 'disabled' : ''}><ha-icon icon="mdi:chevron-right"></ha-icon></button>
+        <button class="icon" data-act="add" aria-label="Nachtragen" title="Nachtragen"><ha-icon icon="mdi:plus"></ha-icon></button>
       </header>`;
     if (this._error || !this._data) {
       this._main.innerHTML = `${nav}<p class="empty" role="status">${esc(this._error || 'Wird geladen …')}</p>`;
@@ -254,7 +277,15 @@ class WorktimeCard extends HTMLElement {
     const month = done.filter((d) => d.inMonth);
     const saldo = total(month, 'saldo');
     const net = total(month, 'net');
-    const open = days.some((d) => d.today && d.saldo === null);
+    const open = days.some((d) => d.today && d.inMonth && d.saldo === null);
+    const count = (reason) => days.filter((d) => d.inMonth && !d.weekend && d.off === reason).length;
+    const urlaub = count('Urlaub');
+    const krank = count('Krank');
+    const info = [
+      `Soll ${duration(net - saldo)} h${open ? ', heute noch nicht mitgezählt' : ''}`,
+      urlaub && `${urlaub} ${urlaub === 1 ? 'Urlaubstag' : 'Urlaubstage'}`,
+      krank && `${krank} ${krank === 1 ? 'Krankheitstag' : 'Krankheitstage'}`,
+    ].filter(Boolean).join(' · ');
 
     const weeks = new Map();
     for (const d of days) {
@@ -269,7 +300,7 @@ class WorktimeCard extends HTMLElement {
       return `<section><div class="week"><span class="grow">Woche ${isoWeek(week[0].date)}</span>${sums}</div>${week.map((d) => this._row(d)).join('')}</section>`;
     }).join('');
     this._main.innerHTML = `${nav}
-      <div class="month"><span class="grow">Gesamter Monat<small>Soll ${duration(net - saldo)} h${open ? ', heute noch nicht mitgezählt' : ''}</small></span>
+      <div class="month"><span class="grow">Gesamter Monat<small>${info}</small></span>
         <span class="net">${duration(net)} h</span>${this._saldo(saldo)}</div>
       ${days.length ? list : '<p class="empty">In diesem Monat gibt es keine Einträge.</p>'}`;
   }
@@ -283,7 +314,7 @@ class WorktimeCard extends HTMLElement {
     const places = [...new Set(d.blocks.map((b) => b.location))];
     const icon = d.blocks.length
       ? this._config.locations[places[0]] || 'mdi:briefcase'
-      : { Urlaub: 'mdi:beach', Feiertag: 'mdi:party-popper', Frei: 'mdi:calendar-blank' }[d.off] || 'mdi:alert-circle-outline';
+      : { Urlaub: 'mdi:beach', Krank: 'mdi:emoticon-sick-outline', Feiertag: 'mdi:party-popper', Frei: 'mdi:calendar-blank' }[d.off] || 'mdi:alert-circle-outline';
     let primary = d.off || 'Keine Zeiten erfasst';
     let secondary = '';
     let end = '';
@@ -291,6 +322,7 @@ class WorktimeCard extends HTMLElement {
       const last = new Date(Math.max(...d.blocks.map((b) => b.end)));
       primary = `${clock(d.blocks[0].start)} – ${d.running ? 'läuft' : clock(last)}`;
       const parts = [places.map(esc).join(', ')];
+      if (d.off) parts.push(d.off);
       if (d.breaks.length) parts.push(`Pause ${d.breaks.map((p) => `${clock(p.from)}–${clock(p.to)}`).join(', ')}`);
       if (d.deducted) parts.push(d.breaks.length ? `${d.deducted} min abgezogen` : `${d.deducted} min Pause`);
       secondary = parts.join(' · ');
@@ -317,7 +349,7 @@ class WorktimeCard extends HTMLElement {
       this._render();
       this._load();
     } else if (act === 'add') {
-      this._openEditor(isoDay(new Date()), true);
+      this._openEditor(isoDay(new Date()), true, 'work');
     } else {
       const day = e.target.closest('.day')?.dataset.day;
       if (day) this._openEditor(day);
@@ -326,15 +358,17 @@ class WorktimeCard extends HTMLElement {
 
   /* ---------- Bearbeiten ---------- */
 
-  async _openEditor(day, pickDate = false) {
+  async _openEditor(day, pickDate = false, mode = null) {
     if (!day) return;
     const date = parseDay(day);
     let blocks = [];
+    let sick = null;
     try {
       const events = await this._events(this._config.calendar, date, addDays(date, 1));
       blocks = (events || [])
         .filter((e) => e.start.dateTime && isoDay(new Date(e.start.dateTime)) === day)
         .map((e) => ({ uid: e.uid, location: e.summary, description: e.description, start: new Date(e.start.dateTime), end: new Date(e.end.dateTime) }));
+      sick = (events || []).filter((e) => this._isSick(e)).map((e) => this._span(e)).find((e) => e.from <= day && day <= e.to) || null;
     } catch (err) {
       this._error = err.message;
       this._render();
@@ -343,22 +377,42 @@ class WorktimeCard extends HTMLElement {
     const today = isoDay(new Date());
     if (day === today) blocks.push(...this._todayBlocks(today));
     blocks.sort((a, b) => a.start - b.start);
-    this._edit = { day, blocks, entries: toEntries(blocks) };
+    this._edit = { day, blocks, sick, entries: toEntries(blocks) };
     const heading = date.toLocaleDateString('de-DE', { weekday: 'long', day: 'numeric', month: 'long' });
     this._dialog.innerHTML = `
       <form method="dialog">
-        <h2>${pickDate ? 'Zeit nachtragen' : heading}</h2>
+        <h2>${pickDate ? 'Nachtragen' : heading}</h2>
+        <div class="tabs"><button type="button" data-act="tab" data-mode="work">Arbeitszeit</button><button type="button" data-act="tab" data-mode="sick">Krank</button></div>
+        <div class="work">
         ${pickDate ? `<label class="field">Tag<input id="date" type="date" value="${day}" max="${today}"></label>` : ''}
         <div class="entries"></div>
         <button type="button" class="text" data-act="new"><ha-icon icon="mdi:plus"></ha-icon>Weiterer Arbeitsblock</button>
         <p class="hint">Pausen ab 15 Minuten werden auf die gesetzliche Pause angerechnet.</p>
+        </div>
+        <div class="sick">
+          <div class="times">
+            <label class="field">Erster Tag<input id="sick-from" type="date" value="${sick?.from || day}"></label>
+            <label class="field">Letzter Tag<input id="sick-to" type="date" value="${sick?.to || day}"></label>
+            ${sick ? '<button type="button" class="icon" data-act="remove-sick" aria-label="Krankheit löschen" title="Krankheit löschen"><ha-icon icon="mdi:delete"></ha-icon></button>' : ''}
+          </div>
+          <p class="hint">Krankheitstage haben kein Soll. An solchen Tagen erfasste Arbeitszeit zählt als Plus.</p>
+        </div>
         <p class="error" role="alert"></p>
         <div class="actions"><button type="button" class="text" data-act="cancel">Abbrechen</button>
           <button type="button" class="primary" data-act="save">Speichern</button></div>
       </form>`;
     this._edit.entries.forEach((entry, i) => this._appendEntry(entry, i));
     if (!blocks.length || pickDate) this._addEntry();
+    this._setMode(mode || (!blocks.length && (sick || day > today) ? 'sick' : 'work'));
     if (!this._dialog.open) this._dialog.showModal();
+  }
+
+  _setMode(mode) {
+    this._edit.mode = mode;
+    this._dialog.querySelector('.work').hidden = mode !== 'work';
+    this._dialog.querySelector('.sick').hidden = mode !== 'sick';
+    this._dialog.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.mode === mode));
+    this._dialog.querySelector('.error').textContent = '';
   }
 
   _appendEntry(entry, i) {
@@ -398,6 +452,14 @@ class WorktimeCard extends HTMLElement {
     const act = button.dataset.act;
     if (act === 'cancel') this._dialog.close();
     if (act === 'new') this._addEntry();
+    if (act === 'tab') this._setMode(button.dataset.mode);
+    if (act === 'remove-sick') {
+      // Gelöscht wird erst beim Speichern, bis dahin lässt es sich zurücknehmen.
+      const removed = !this._edit.sickRemoved;
+      this._edit.sickRemoved = removed;
+      this._dialog.querySelectorAll('.sick input').forEach((el) => { el.disabled = removed; });
+      this._toggleRemove(button, removed, 'Krankheit löschen');
+    }
     if (act === 'save') this._save(button);
     if (act === 'break') {
       const list = button.closest('fieldset').querySelector('.breaks');
@@ -416,11 +478,29 @@ class WorktimeCard extends HTMLElement {
       entry.removed = !entry.removed;
       row.classList.toggle('removed', entry.removed);
       row.querySelectorAll('input, select, button').forEach((el) => { el.disabled = entry.removed && el !== button; });
-      const label = entry.removed ? 'Löschen zurücknehmen' : 'Arbeitsblock löschen';
-      button.setAttribute('aria-label', label);
-      button.title = label;
-      button.querySelector('ha-icon').setAttribute('icon', entry.removed ? 'mdi:undo' : 'mdi:delete');
+      this._toggleRemove(button, entry.removed, 'Arbeitsblock löschen');
     }
+  }
+
+  _toggleRemove(button, removed, text) {
+    const label = removed ? 'Löschen zurücknehmen' : text;
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.querySelector('ha-icon').setAttribute('icon', removed ? 'mdi:undo' : 'mdi:delete');
+  }
+
+  async _sickChanges() {
+    const { sick, sickRemoved } = this._edit;
+    if (sickRemoved) return [{ type: 'delete', block: sick }];
+    const from = this._dialog.querySelector('#sick-from').value;
+    const to = this._dialog.querySelector('#sick-to').value;
+    if (!from || !to) throw new Error('Bitte den ersten und letzten Tag angeben.');
+    if (to < from) throw new Error('Der letzte Tag darf nicht vor dem ersten liegen.');
+    if (sick && sick.from === from && sick.to === to) return [];
+    const events = await this._events(this._config.calendar, parseDay(from), addDays(parseDay(to), 1));
+    const others = (events || []).filter((e) => this._isSick(e) && e.uid !== sick?.uid).map((e) => this._span(e));
+    if (others.some((e) => e.from <= to && e.to >= from)) throw new Error('Für diesen Zeitraum ist schon Krankheit eingetragen.');
+    return [{ type: sick ? 'update' : 'create', block: sick, allDay: true, start: from, end: isoDay(addDays(parseDay(to), 1)), location: this._config.sick_title }];
   }
 
   /** Liest das Formular und liefert die nötigen Änderungen. Wirft bei ungültigen Zeiten. */
@@ -489,13 +569,13 @@ class WorktimeCard extends HTMLElement {
     const entity_id = this._config.calendar;
     const local = (d) => `${isoDay(d)}T${inputTime(d)}:${pad(d.getSeconds())}`;
     const event = (ch) => {
-      const data = { summary: ch.location, dtstart: local(ch.start), dtend: local(ch.end) };
+      const data = { summary: ch.location, dtstart: ch.allDay ? ch.start : local(ch.start), dtend: ch.allDay ? ch.end : local(ch.end) };
       if (ch.block?.description) data.description = ch.block.description;
       return data;
     };
     button.disabled = true;
     try {
-      const changes = this._changes();
+      const changes = this._edit.mode === 'sick' ? await this._sickChanges() : this._changes();
       for (const ch of changes) {
         if (ch.type === 'create') await this._hass.callWS({ type: 'calendar/event/create', entity_id, event: event(ch) });
         if (ch.type === 'update') await this._hass.callWS({ type: 'calendar/event/update', entity_id, uid: ch.block.uid, event: event(ch) });
@@ -562,13 +642,18 @@ dialog { background:var(--ha-dialog-surface-background,var(--ha-card-background,
 :host([dark]) dialog { color-scheme:dark; }
 dialog::backdrop { background:rgba(0,0,0,.45); }
 h2 { margin:0 0 16px; font-size:22px; line-height:28px; font-weight:400; }
+.tabs { display:flex; gap:4px; padding:4px; margin-bottom:16px; border-radius:22px; background:color-mix(in srgb, var(--primary-text-color) 6%, transparent); }
+.tabs button { flex:1; min-height:36px; border-radius:18px; font-weight:500; color:var(--secondary-text-color); }
+.tabs button[aria-pressed=true] { background:color-mix(in srgb, var(--primary-color) 18%, transparent); color:var(--primary-text-color); }
+[hidden] { display:none; }
+.sick .times { margin-top:0; }
 fieldset { margin:0 0 12px; padding:12px; border:1px solid var(--divider-color); border-radius:var(--ha-card-border-radius,12px); min-width:0; }
 fieldset.removed :is(select, .times, .text) { opacity:.4; text-decoration:line-through; }
 .line, .times { display:flex; gap:8px; align-items:flex-end; }
 .times { margin-top:10px; }
 .break .icon { margin-right:-4px; }
 .field { flex:1; min-width:0; display:block; font-size:12px; line-height:18px; color:var(--secondary-text-color); }
-form > .field { margin-bottom:12px; }
+.work > .field { margin-bottom:12px; }
 input, select, .runs { display:block; font:inherit; font-size:16px; color:var(--primary-text-color); background:var(--input-fill-color,rgba(128,128,128,.12)); border:0;
   border-radius:8px; height:44px; width:100%; min-width:0; padding:0 10px; box-sizing:border-box; }
 .runs { background:none; line-height:44px; padding:0; }
