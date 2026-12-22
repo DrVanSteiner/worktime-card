@@ -6,6 +6,7 @@ Karte für Home Assistant, die Arbeitszeiten aus einem Kalender anzeigt und bear
 - Plus und Minus je Tag, Woche und Monat
 - Beginn, Ende und Pausen korrigieren, Zeiten nachtragen und löschen
 - Urlaub aus Kalendern anzeigen, Krankheitstage eintragen, ändern und löschen
+- Angezeigten Monat als Excel-Datei speichern
 - Folgt dem Theme von Home Assistant, hell und dunkel
 
 ## Installation
@@ -41,7 +42,11 @@ absence_calendars:
 
 ## Krankheit
 
-Krankheitstage speichert die Karte als ganztägige Einträge im Kalender aus `calendar`. Sie bleiben damit in Home Assistant. Der Sensor für die Solltage muss diese Einträge berücksichtigen.
+Krankheitstage speichert die Karte als ganztägige Einträge im Kalender aus `calendar`. Sie bleiben damit in Home Assistant. Der Sensor für die Solltage muss diese Einträge berücksichtigen. Damit ein Krankheitstag mit ±0 zählt, muss der Sensor aus `balance_entity` für ihn auch dann 0 melden, wenn an dem Tag gearbeitet wurde.
+
+## Excel-Export
+
+Der Excel-Knopf neben dem Plus speichert den angezeigten Monat als `.xlsx`, mit einer Zeile je Tag und einer Summenzeile. Ein laufender Tag steht in der Liste, zählt aber noch nicht mit. Die Datei nutzt das Datumssystem 1904, weil Excel negative Zeiten sonst nicht anzeigt.
 
 ## Pausen
 

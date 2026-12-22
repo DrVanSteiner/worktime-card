@@ -1,5 +1,5 @@
 /* Worktime Card: Arbeitszeiten in Home Assistant anzeigen und bearbeiten */
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 
 const DEFAULTS = {
   title: 'Arbeitszeit',
@@ -71,6 +71,91 @@ function toEntries(blocks) {
     }
   }
   return entries;
+}
+
+/* ---------- Excel-Export ---------- */
+
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c;
+});
+
+function crc32(bytes) {
+  let c = -1;
+  for (const b of bytes) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+  return ~c >>> 0;
+}
+
+/** Packt Textdateien unkomprimiert in ein ZIP-Archiv, mehr braucht das Format .xlsx nicht. */
+function zip(files) {
+  const encoder = new TextEncoder();
+  const parts = [];
+  const directory = [];
+  let offset = 0;
+  const record = (size, fields) => {
+    const view = new DataView(new ArrayBuffer(size));
+    for (const [pos, bytes, value] of fields) view[bytes === 4 ? 'setUint32' : 'setUint16'](pos, value, true);
+    return new Uint8Array(view.buffer);
+  };
+  for (const [path, text] of Object.entries(files)) {
+    const name = encoder.encode(path);
+    const data = encoder.encode(text);
+    const crc = crc32(data);
+    // Version, UTF-8-Namen, keine Kompression, festes Datum 1.1.1980, Prüfsumme und Größen.
+    const common = (at) => [[at, 2, 20], [at + 2, 2, 0x800], [at + 8, 2, 0x21], [at + 10, 4, crc],
+      [at + 14, 4, data.length], [at + 18, 4, data.length], [at + 22, 2, name.length]];
+    parts.push(record(30, [[0, 4, 0x04034b50], ...common(4)]), name, data);
+    directory.push(record(46, [[0, 4, 0x02014b50], [4, 2, 20], ...common(6), [42, 4, offset]]), name);
+    offset += 30 + name.length + data.length;
+  }
+  const size = directory.reduce((sum, part) => sum + part.length, 0);
+  const count = Object.keys(files).length;
+  const end = record(22, [[0, 4, 0x06054b50], [8, 2, count], [10, 2, count], [12, 4, size], [16, 4, offset]]);
+  return new Blob([...parts, ...directory, end], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+
+// Reihenfolge der Zellformate in styles.xml
+const CELL = { text: 0, head: 1, date: 2, time: 3, hours: 4, saldo: 5, sumText: 6, sumHours: 7, sumSaldo: 8, headText: 9, number: 10 };
+
+const XLSX_COLUMNS = [
+  ['KW', 8], ['Tag', 8], ['Datum', 12], ['Beginn', 9], ['Ende', 9], ['Pausen', 24], ['Pause genommen', 16],
+  ['Pause abgezogen', 16], ['Arbeitszeit', 12], ['Soll', 9], ['Plus/Minus', 12], ['Arbeitsort', 24], ['Bemerkung', 26],
+];
+
+const XLSX_TEXT_COLUMNS = ['Pausen', 'Arbeitsort', 'Bemerkung'];
+
+/** Baut die Arbeitsmappe aus Zeilen von Zellen [Wert, Format, Formel]. */
+function workbook(sheetName, rows) {
+  const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+  const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const office = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const pkg = 'http://schemas.openxmlformats.org/package/2006';
+  const type = 'application/vnd.openxmlformats-officedocument.spreadsheetml';
+  const cell = (value, column, row) => {
+    if (!value) return '';
+    const [content, style, formula] = value;
+    const ref = `${String.fromCharCode(65 + column)}${row + 1}`;
+    if (typeof content === 'number') return `<c r="${ref}" s="${style}">${formula ? `<f>${formula}</f>` : ''}<v>${content}</v></c>`;
+    return `<c r="${ref}" s="${style}" t="inlineStr"><is><t xml:space="preserve">${esc(content.replace(/[\u0000-\u001f]/g, ' '))}</t></is></c>`;
+  };
+  const xf = (format, font = 0, fill = 0, border = 0, align = '') => `<xf numFmtId="${format}" fontId="${font}" fillId="${fill}" borderId="${border}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"${align ? ` applyAlignment="1"><alignment ${align}/></xf>` : '/>'}`;
+  const center = 'horizontal="center"';
+  return zip({
+    '[Content_Types].xml': `${xml}<Types xmlns="${pkg}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${type}.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="${type}.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="${type}.styles+xml"/></Types>`,
+    '_rels/.rels': `${xml}<Relationships xmlns="${pkg}/relationships"><Relationship Id="rId1" Type="${office}/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+    // Nur mit dem Datumssystem 1904 zeigt Excel negative Zeiten an.
+    'xl/workbook.xml': `${xml}<workbook xmlns="${main}" xmlns:r="${office}"><workbookPr date1904="1"/><sheets><sheet name="${esc(sheetName)}" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    'xl/_rels/workbook.xml.rels': `${xml}<Relationships xmlns="${pkg}/relationships"><Relationship Id="rId1" Type="${office}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${office}/styles" Target="styles.xml"/></Relationships>`,
+    'xl/styles.xml': `${xml}<styleSheet xmlns="${main}"><numFmts count="4"><numFmt numFmtId="164" formatCode="dd\\.mm\\.yyyy"/><numFmt numFmtId="165" formatCode="hh:mm"/><numFmt numFmtId="166" formatCode="[h]:mm"/><numFmt numFmtId="167" formatCode="&quot;+&quot;[h]:mm;&quot;-&quot;[h]:mm;[h]:mm"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE8EEF4"/></patternFill></fill></fills><borders count="2"><border/><border><left/><right/><top style="thin"><color auto="1"/></top><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="11">${[
+      xf(0), xf(0, 1, 2, 0, center), xf(164, 0, 0, 0, center), xf(165, 0, 0, 0, center), xf(166, 0, 0, 0, center), xf(167, 0, 0, 0, center),
+      xf(0, 1, 0, 1), xf(166, 1, 0, 1, center), xf(167, 1, 0, 1, center), xf(0, 1, 2), xf(0, 0, 0, 0, center),
+    ].join('')}</cellXfs><cellStyles count="1"><cellStyle name="Standard" xfId="0" builtinId="0"/></cellStyles></styleSheet>`,
+    'xl/worksheets/sheet1.xml': `${xml}<worksheet xmlns="${main}"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${
+      XLSX_COLUMNS.map(([, width], i) => `<col min="${i + 1}" max="${i + 1}" width="${width}" customWidth="1"/>`).join('')}</cols><sheetData>${
+      rows.map((row, r) => `<row r="${r + 1}">${row.map((value, c) => cell(value, c, r)).join('')}</row>`).join('')
+    }</sheetData><pageSetup paperSize="9" orientation="landscape" fitToHeight="0"/></worksheet>`,
+  });
 }
 
 class WorktimeCard extends HTMLElement {
@@ -265,6 +350,7 @@ class WorktimeCard extends HTMLElement {
         <h1>${title}</h1>
         <button class="icon" data-act="prev" aria-label="Vorheriger Monat"><ha-icon icon="mdi:chevron-left"></ha-icon></button>
         <button class="icon" data-act="next" aria-label="Nächster Monat" ${last ? 'disabled' : ''}><ha-icon icon="mdi:chevron-right"></ha-icon></button>
+        <button class="icon" data-act="export" aria-label="Als Excel-Datei speichern" title="Als Excel-Datei speichern" disabled><ha-icon icon="mdi:microsoft-excel"></ha-icon></button>
         <button class="icon" data-act="add" aria-label="Nachtragen" title="Nachtragen"><ha-icon icon="mdi:plus"></ha-icon></button>
       </header>`;
     if (this._error || !this._data) {
@@ -303,6 +389,7 @@ class WorktimeCard extends HTMLElement {
       <div class="month"><span class="grow">Gesamter Monat<small>${info}</small></span>
         <span class="net">${duration(net)} h</span>${this._saldo(saldo)}</div>
       ${days.length ? list : '<p class="empty">In diesem Monat gibt es keine Einträge.</p>'}`;
+    this._main.querySelector('[data-act=export]').disabled = !days.some((d) => d.inMonth);
   }
 
   _saldo(min) {
@@ -348,12 +435,62 @@ class WorktimeCard extends HTMLElement {
       this._data = null;
       this._render();
       this._load();
+    } else if (act === 'export') {
+      this._export();
     } else if (act === 'add') {
       this._openEditor(isoDay(new Date()), true, 'work');
     } else {
       const day = e.target.closest('.day')?.dataset.day;
       if (day) this._openEditor(day);
     }
+  }
+
+  /** Speichert den angezeigten Monat als Excel-Datei. Die Summen stimmen mit der Karte überein. */
+  _export() {
+    const days = this._days().filter((d) => d.inMonth).reverse();
+    const hours = (min) => [min / 1440, CELL.hours];
+    const time = (d) => [(d.getHours() * 60 + d.getMinutes()) / 1440, CELL.time];
+    const rows = [XLSX_COLUMNS.map(([name]) => [name, XLSX_TEXT_COLUMNS.includes(name) ? CELL.headText : CELL.head])];
+    for (const d of days) {
+      const worked = d.blocks.length > 0;
+      const counted = d.saldo !== null;
+      const pause = d.breaks.reduce((sum, p) => sum + (p.to - p.from) / 60000, 0);
+      rows.push([
+        [isoWeek(d.date), CELL.number],
+        [WEEKDAYS[d.date.getDay()], CELL.number],
+        [(Date.UTC(d.date.getFullYear(), d.date.getMonth(), d.date.getDate()) - Date.UTC(1904, 0, 1)) / 86400000, CELL.date],
+        worked && time(d.blocks[0].start),
+        worked && !d.running && time(new Date(Math.max(...d.blocks.map((b) => b.end)))),
+        d.breaks.length > 0 && [d.breaks.map((p) => `${clock(p.from)}–${clock(p.to)}`).join(', '), CELL.text],
+        worked && counted && hours(Math.round(pause)),
+        worked && counted && hours(d.deducted),
+        counted && hours(d.net),
+        counted && hours(d.net - d.saldo),
+        counted && [d.saldo / 1440, CELL.saldo],
+        worked && [[...new Set(d.blocks.map((b) => b.location))].join(', '), CELL.text],
+        [counted || !worked ? d.off || (worked ? '' : 'Keine Zeiten erfasst') : [d.off, d.running ? 'läuft, nicht mitgezählt' : 'noch nicht mitgezählt'].filter(Boolean).join(', '), CELL.text],
+      ]);
+    }
+    const last = rows.length;
+    const sum = (column, style) => [
+      rows.slice(1).reduce((total, row) => total + (row[column] ? row[column][0] : 0), 0), style,
+      `SUM(${String.fromCharCode(65 + column)}2:${String.fromCharCode(65 + column)}${last})`,
+    ];
+    rows.push(XLSX_COLUMNS.map((_, i) => {
+      if (i === 0) return ['Summe', CELL.sumText];
+      if (i === 10) return sum(i, CELL.sumSaldo);
+      return i >= 6 && i <= 9 ? sum(i, CELL.sumHours) : ['', CELL.sumText];
+    }));
+    const count = (reason) => days.filter((d) => !d.weekend && d.off === reason).length;
+    rows.push([], [['Urlaubstage', CELL.text], null, [count('Urlaub'), CELL.number]], [['Krankheitstage', CELL.text], null, [count('Krank'), CELL.number]]);
+
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(workbook(this._month.toLocaleDateString('de-DE', { month: 'long', year: 'numeric' }), rows));
+    link.download = `${this._config.title}_${isoDay(this._month).slice(0, 7)}.xlsx`;
+    this.shadowRoot.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
   }
 
   /* ---------- Bearbeiten ---------- */
@@ -395,7 +532,7 @@ class WorktimeCard extends HTMLElement {
             <label class="field">Letzter Tag<input id="sick-to" type="date" value="${sick?.to || day}"></label>
             ${sick ? '<button type="button" class="icon" data-act="remove-sick" aria-label="Krankheit löschen" title="Krankheit löschen"><ha-icon icon="mdi:delete"></ha-icon></button>' : ''}
           </div>
-          <p class="hint">Krankheitstage haben kein Soll. An solchen Tagen erfasste Arbeitszeit zählt als Plus.</p>
+          <p class="hint">Krankheitstage zählen mit ±0, auch wenn an ihnen gearbeitet wurde.</p>
         </div>
         <p class="error" role="alert"></p>
         <div class="actions"><button type="button" class="text" data-act="cancel">Abbrechen</button>
@@ -634,6 +771,8 @@ h1 { flex:1; margin:0; font-size:var(--ha-card-header-font-size,24px); line-heig
 @container (max-width:460px) {
   .month, .week, .day { gap:10px; }
   .badge { display:none; }
+  h1 { font-size:20px; }
+  header .icon { width:40px; }
   .date { margin-right:4px; }
   .net { min-width:58px; } .saldo { min-width:64px; }
 }
