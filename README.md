@@ -8,6 +8,7 @@ A Home Assistant card that shows working hours from a calendar and lets you edit
 - Correct start, end and breaks, add missing entries and delete them
 - Show vacation from calendars; add, change and delete sick days
 - Save the month shown as an Excel file
+- Change your worktime settings in a dialog, optionally behind a PIN
 - English and German, following your Home Assistant language
 - Follows the Home Assistant theme, light and dark
 
@@ -45,6 +46,8 @@ absence_calendars:
 | `free_days` | empty | Additional days off every year as `MM-DD`, for example `'12-24'` |
 | `refresh_event` | `worktime_updated` | Event fired after a change, so that the sensors can recalculate |
 | `attributes` | see above | Maps attribute names if your sensors use different ones, for example `target_days: my_days` |
+| `settings` | empty | `input_number` and `input_datetime` entities to change in the settings dialog, as entity ID or as `entity` and `name`. The gear button appears only if this is set. |
+| `settings_pin_entity` | empty | `input_text` that stores the PIN for the settings dialog. Without it, the dialog opens without a PIN. |
 | `title` | Worktime | First part of the Excel file name |
 
 ## Sick days
@@ -54,6 +57,20 @@ The card saves sick days as all-day events in the calendar set in `calendar`, so
 ## Excel export
 
 The Excel button next to the plus saves the month shown as `.xlsx`, with one row per day and a total row. A running day is listed but not counted yet. The file uses the 1904 date system, because Excel does not show negative times otherwise.
+
+## Settings dialog
+
+```yaml
+settings:
+  - entity: input_number.worktime_target_per_day
+    name: Target per day
+  - input_datetime.worktime_count_from
+settings_pin_entity: input_text.worktime_settings_pin
+```
+
+For the PIN, create a text helper with a maximum length of 255. The first person to open the settings chooses the PIN, and it can be changed in the dialog. If you forget it, clear the text helper and choose a new one.
+
+The helper stores a salted hash instead of the PIN. The PIN only hides the settings in this card: any Home Assistant user who can open the entities elsewhere can still change them.
 
 ## Breaks
 

@@ -1,5 +1,5 @@
 /* Worktime Card: view and edit working hours in Home Assistant */
-const VERSION = '0.6.2';
+const VERSION = '0.7.0';
 
 const DEFAULTS = {
   title: '',
@@ -17,6 +17,8 @@ const DEFAULTS = {
   absence_match: ['vacation'],
   sick_title: 'Sick',
   free_days: [],
+  settings: [],
+  settings_pin_entity: '',
   locations: {
     'Home office': 'mdi:home-account',
     Office: 'mdi:office-building',
@@ -55,6 +57,10 @@ const STRINGS = {
     firstDay: 'First day', lastDay: 'Last day', deleteSick: 'Delete sick leave', sickHint: 'Sick days count as ±0, even if you worked on them.',
     cancel: 'Cancel', save: 'Save', location: 'Location', deleteBlock: 'Delete work block', start: 'Start', end: 'End', stillRunning: 'still running',
     addBreak: 'Add break', breakFrom: 'Break from', breakTo: 'to', deleteBreak: 'Delete break', undoDelete: 'Undo delete',
+    settings: 'Settings', pin: 'PIN', unlock: 'Open', pinHint: 'Choose a PIN of 4 to 8 digits. It is needed every time the settings are opened.',
+    newPin: 'New PIN', repeatPin: 'Repeat PIN', setPin: 'Set PIN', changePin: 'Change PIN',
+    wrongPin: 'The PIN is wrong.', pinFormat: 'The PIN must have 4 to 8 digits.', pinMismatch: 'The two PINs do not match.',
+    entityMissing: (id) => `${id} is not available.`, invalidValue: (name) => `Please enter a valid value for "${name}".`,
     columns: { week: 'Week', day: 'Day', date: 'Date', start: 'Start', end: 'End', breaks: 'Breaks', taken: 'Break taken', deducted: 'Break deducted', net: 'Worktime', target: 'Target', balance: 'Balance', location: 'Location', note: 'Note' },
     total: 'Total', vacationTotal: 'Vacation days', sickTotal: 'Sick days', runningNotCounted: 'running, not counted', notCountedYet: 'not counted yet',
     calendarMissing: (id) => `${id} was not found.`, loadFailed: 'The calendar could not be loaded.', saveFailed: 'Saving failed.',
@@ -81,6 +87,10 @@ const STRINGS = {
     firstDay: 'Erster Tag', lastDay: 'Letzter Tag', deleteSick: 'Krankheit löschen', sickHint: 'Krankheitstage zählen mit ±0, auch wenn an ihnen gearbeitet wurde.',
     cancel: 'Abbrechen', save: 'Speichern', location: 'Arbeitsort', deleteBlock: 'Arbeitsblock löschen', start: 'Beginn', end: 'Ende', stillRunning: 'läuft noch',
     addBreak: 'Pause hinzufügen', breakFrom: 'Pause von', breakTo: 'bis', deleteBreak: 'Pause löschen', undoDelete: 'Löschen zurücknehmen',
+    settings: 'Einstellungen', pin: 'PIN', unlock: 'Öffnen', pinHint: 'Lege eine PIN mit 4 bis 8 Ziffern fest. Sie wird bei jedem Öffnen der Einstellungen abgefragt.',
+    newPin: 'Neue PIN', repeatPin: 'PIN wiederholen', setPin: 'PIN festlegen', changePin: 'PIN ändern',
+    wrongPin: 'Die PIN ist falsch.', pinFormat: 'Die PIN muss 4 bis 8 Ziffern haben.', pinMismatch: 'Die beiden PINs stimmen nicht überein.',
+    entityMissing: (id) => `${id} ist nicht verfügbar.`, invalidValue: (name) => `Bitte einen gültigen Wert für „${name}“ angeben.`,
     columns: { week: 'KW', day: 'Tag', date: 'Datum', start: 'Beginn', end: 'Ende', breaks: 'Pausen', taken: 'Pause genommen', deducted: 'Pause abgezogen', net: 'Arbeitszeit', target: 'Soll', balance: 'Plus/Minus', location: 'Arbeitsort', note: 'Bemerkung' },
     total: 'Summe', vacationTotal: 'Urlaubstage', sickTotal: 'Krankheitstage', runningNotCounted: 'läuft, nicht mitgezählt', notCountedYet: 'noch nicht mitgezählt',
     calendarMissing: (id) => `${id} wurde nicht gefunden.`, loadFailed: 'Der Kalender konnte nicht geladen werden.', saveFailed: 'Speichern hat nicht geklappt.',
@@ -145,6 +155,41 @@ function toEntries(blocks) {
   }
   return entries;
 }
+
+/* ---------- Settings PIN ---------- */
+
+/** SHA-256 as hex. crypto.subtle is missing when Home Assistant is opened over plain HTTP. */
+function sha256(text) {
+  const primes = [];
+  for (let n = 2; primes.length < 64; n++) if (primes.every((p) => n % p)) primes.push(n);
+  const fraction = (x) => ((x - Math.floor(x)) * 2 ** 32) >>> 0;
+  const k = primes.map((p) => fraction(Math.cbrt(p)));
+  const hash = primes.slice(0, 8).map((p) => fraction(Math.sqrt(p)));
+  const bytes = new TextEncoder().encode(text);
+  const data = new DataView(new ArrayBuffer(Math.ceil((bytes.length + 9) / 64) * 64));
+  bytes.forEach((b, i) => data.setUint8(i, b));
+  data.setUint8(bytes.length, 0x80);
+  data.setUint32(data.byteLength - 4, bytes.length * 8);
+  const rotate = (x, n) => (x >>> n) | (x << (32 - n));
+  for (let block = 0; block < data.byteLength; block += 64) {
+    const w = Array.from({ length: 16 }, (_, i) => data.getUint32(block + i * 4));
+    let [a, b, c, d, e, f, g, h] = hash;
+    for (let i = 0; i < 64; i++) {
+      if (i > 15) {
+        const [x, y] = [w[i - 15], w[i - 2]];
+        w[i] = (w[i - 16] + (rotate(x, 7) ^ rotate(x, 18) ^ (x >>> 3)) + w[i - 7] + (rotate(y, 17) ^ rotate(y, 19) ^ (y >>> 10))) | 0;
+      }
+      const t1 = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i]) | 0;
+      const t2 = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+      [a, b, c, d, e, f, g, h] = [(t1 + t2) | 0, a, b, c, (d + t1) | 0, e, f, g];
+    }
+    [a, b, c, d, e, f, g, h].forEach((v, i) => { hash[i] = (hash[i] + v) | 0; });
+  }
+  return hash.map((v) => (v >>> 0).toString(16).padStart(8, '0')).join('');
+}
+
+/** Stored as "salt:hash", so the PIN does not appear in the state history. */
+const hashPin = (pin, salt) => `${salt}:${sha256(`${salt}:${pin}`)}`;
 
 /* ---------- Excel export ---------- */
 
@@ -250,6 +295,8 @@ class WorktimeCard extends HTMLElement {
       }
     });
     this._dialog.addEventListener('click', (e) => this._onDialogClick(e));
+    // The buttons do the work, a submit must not close the dialog.
+    this._dialog.addEventListener('submit', (e) => e.preventDefault());
     this._dialog.addEventListener('change', (e) => {
       if (e.target.id === 'date') this._openEditor(e.target.value, true, 'work');
     });
@@ -259,6 +306,10 @@ class WorktimeCard extends HTMLElement {
     this._config = { ...DEFAULTS, ...config, attributes: { ...ATTRIBUTES, ...config.attributes } };
     if (!Object.keys(this._config.locations || {}).length) {
       throw new Error('"locations" must contain at least one location.');
+    }
+    this._config.settings = this._config.settings.map((s) => (typeof s === 'string' ? { entity: s } : s));
+    if (!this._config.settings.every((s) => /^input_(number|datetime)\./.test(s.entity))) {
+      throw new Error('"settings" supports only input_number and input_datetime entities.');
     }
     if (this._hass) this._load();
   }
@@ -460,6 +511,7 @@ class WorktimeCard extends HTMLElement {
         <button class="icon" data-act="next" aria-label="${t.nextMonth}" ${last ? 'disabled' : ''}><ha-icon icon="mdi:chevron-right"></ha-icon></button>
         <button class="icon" data-act="export" aria-label="${t.export}" title="${t.export}" disabled><ha-icon icon="mdi:microsoft-excel"></ha-icon></button>
         <button class="icon" data-act="add" aria-label="${t.add}" title="${t.add}"><ha-icon icon="mdi:plus"></ha-icon></button>
+        ${this._config.settings.length ? `<button class="icon" data-act="settings" aria-label="${t.settings}" title="${t.settings}"><ha-icon icon="mdi:cog"></ha-icon></button>` : ''}
       </header>`;
     if (this._error || !this._data) {
       this._main.innerHTML = `${nav}<p class="empty" role="status">${esc(this._error || t.loading)}</p>`;
@@ -618,6 +670,8 @@ class WorktimeCard extends HTMLElement {
       this._export();
     } else if (act === 'add') {
       this._openEditor(isoDay(new Date()), true, 'work');
+    } else if (act === 'settings') {
+      this._openSettings();
     } else {
       const day = e.target.closest('.day')?.dataset.day;
       if (day) this._openEditor(day);
@@ -782,6 +836,10 @@ class WorktimeCard extends HTMLElement {
       this._toggleRemove(button, removed, this._t.deleteSick);
     }
     if (act === 'save') this._save(button);
+    if (act === 'unlock') this._unlock();
+    if (act === 'change-pin') this._showPinForm(true);
+    if (act === 'set-pin') this._run(button, () => this._setPin());
+    if (act === 'save-settings') this._run(button, () => this._saveSettings());
     if (act === 'break') {
       const list = button.closest('fieldset').querySelector('.breaks');
       list.insertAdjacentHTML('beforeend', this._breakRow());
@@ -917,6 +975,127 @@ class WorktimeCard extends HTMLElement {
     }
     button.disabled = false;
   }
+
+  /* ---------- Settings ---------- */
+
+  _showDialog(title, body, action, label) {
+    this._dialog.innerHTML = `
+      <form method="dialog" novalidate>
+        <h2>${title}</h2>
+        ${body}
+        <p class="error" role="alert"></p>
+        <div class="actions"><button type="button" class="text" data-act="cancel">${this._t.cancel}</button>
+          ${action ? `<button type="submit" class="primary" data-act="${action}">${label}</button>` : ''}</div>
+      </form>`;
+    if (!this._dialog.open) this._dialog.showModal();
+    this._dialog.querySelector('input')?.focus();
+  }
+
+  _dialogError(text) {
+    this._dialog.querySelector('.error').textContent = text;
+  }
+
+  /** Runs a dialog action and shows its error. */
+  async _run(button, action) {
+    this._dialogError('');
+    button.disabled = true;
+    try {
+      await action();
+    } catch (err) {
+      this._dialogError(err.message || this._t.saveFailed);
+    }
+    button.disabled = false;
+  }
+
+  _pinField(id, label) {
+    return `<label class="field">${label}<input id="${id}" type="password" inputmode="numeric" maxlength="8" autocomplete="off"></label>`;
+  }
+
+  /** The PIN hides the settings in this card only. It does not protect the entities themselves. */
+  _openSettings() {
+    const t = this._t;
+    const id = this._config.settings_pin_entity;
+    if (!id) {
+      this._showSettings();
+      return;
+    }
+    const pin = this._hass.states[id]?.state;
+    if (pin === undefined || pin === 'unavailable') {
+      this._showDialog(t.settings, '');
+      this._dialogError(t.entityMissing(id));
+    } else if (pin === '' || pin === 'unknown') {
+      this._showPinForm(false);
+    } else {
+      this._showDialog(t.settings, this._pinField('pin', t.pin), 'unlock', t.unlock);
+    }
+  }
+
+  _unlock() {
+    const input = this._dialog.querySelector('#pin');
+    const stored = this._hass.states[this._config.settings_pin_entity]?.state || '';
+    if (hashPin(input.value, stored.split(':')[0]) === stored) {
+      this._showSettings();
+      return;
+    }
+    input.value = '';
+    input.focus();
+    this._dialogError(this._t.wrongPin);
+  }
+
+  _showPinForm(change) {
+    const t = this._t;
+    this._showDialog(change ? t.changePin : t.setPin, `<p class="hint">${t.pinHint}</p>
+      <div class="times">${this._pinField('new-pin', t.newPin)}${this._pinField('repeat-pin', t.repeatPin)}</div>`, 'set-pin', t.save);
+  }
+
+  async _setPin() {
+    const [pin, repeat] = ['#new-pin', '#repeat-pin'].map((id) => this._dialog.querySelector(id).value);
+    if (!/^\d{4,8}$/.test(pin)) throw new Error(this._t.pinFormat);
+    if (pin !== repeat) throw new Error(this._t.pinMismatch);
+    const salt = Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, '0')).join('');
+    await this._hass.callService('input_text', 'set_value', { value: hashPin(pin, salt) }, { entity_id: this._config.settings_pin_entity });
+    this._showSettings();
+  }
+
+  _showSettings() {
+    const t = this._t;
+    const rows = this._config.settings.map(({ entity, name }, i) => {
+      const state = this._hass.states[entity];
+      const a = state?.attributes || {};
+      const label = esc(name || a.friendly_name || entity);
+      if (!state || state.state === 'unavailable') return `<p class="hint">${label}: ${t.entityMissing(esc(entity))}</p>`;
+      let input;
+      if (entity.startsWith('input_number.')) {
+        input = `type="number" inputmode="decimal" min="${a.min}" max="${a.max}" step="${a.step}" value="${Number(state.state)}"`;
+      } else {
+        const type = a.has_date && a.has_time ? 'datetime-local' : a.has_date ? 'date' : 'time';
+        input = `type="${type}" value="${esc(state.state.replace(' ', 'T').replace(/(\d\d:\d\d):\d\d$/, '$1'))}"`;
+      }
+      return `<label class="field setting">${label}${a.unit_of_measurement ? ` (${esc(a.unit_of_measurement)})` : ''}<input data-setting="${i}" ${input} required></label>`;
+    }).join('');
+    const changePin = this._config.settings_pin_entity
+      ? `<button type="button" class="text" data-act="change-pin"><ha-icon icon="mdi:lock-reset"></ha-icon>${t.changePin}</button>` : '';
+    this._showDialog(t.settings, rows + changePin, 'save-settings', t.save);
+  }
+
+  async _saveSettings() {
+    const changed = [...this._dialog.querySelectorAll('[data-setting]')].filter((el) => el.value !== el.defaultValue || !el.validity.valid);
+    const setting = (el) => this._config.settings[el.dataset.setting];
+    for (const el of changed) {
+      const { entity, name } = setting(el);
+      if (!el.validity.valid) throw new Error(this._t.invalidValue(name || this._hass.states[entity].attributes.friendly_name || entity));
+    }
+    for (const el of changed) {
+      const { entity } = setting(el);
+      if (el.type === 'number') {
+        await this._hass.callService('input_number', 'set_value', { value: Number(el.value) }, { entity_id: entity });
+      } else {
+        const key = { date: 'date', time: 'time', 'datetime-local': 'datetime' }[el.type];
+        await this._hass.callService('input_datetime', 'set_datetime', { [key]: el.value.replace('T', ' ') }, { entity_id: entity });
+      }
+    }
+    this._dialog.close();
+  }
 }
 
 const STYLE = `
@@ -993,7 +1172,7 @@ fieldset.removed :is(select, .times, .text) { opacity:.4; text-decoration:line-t
 .times { margin-top:10px; }
 .break .icon { margin-right:-4px; }
 .field { flex:1; min-width:0; display:block; font-size:12px; line-height:18px; color:var(--secondary-text-color); }
-.work > .field { margin-bottom:12px; }
+.work > .field, .setting { margin-bottom:12px; }
 input, select, .runs { display:block; font:inherit; font-size:16px; color:var(--primary-text-color); background:var(--input-fill-color,rgba(128,128,128,.12)); border:0;
   border-radius:8px; height:44px; width:100%; min-width:0; padding:0 10px; box-sizing:border-box; }
 .runs { background:none; line-height:44px; padding:0; }
