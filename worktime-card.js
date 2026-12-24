@@ -1,5 +1,5 @@
 /* Worktime Card: view and edit working hours in Home Assistant */
-const VERSION = '0.7.0';
+const VERSION = '0.8.0';
 
 const DEFAULTS = {
   title: '',
@@ -60,6 +60,9 @@ const STRINGS = {
     settings: 'Settings', pin: 'PIN', unlock: 'Open', pinHint: 'Choose a PIN of 4 to 8 digits. It is needed every time the settings are opened.',
     newPin: 'New PIN', repeatPin: 'Repeat PIN', setPin: 'Set PIN', changePin: 'Change PIN',
     wrongPin: 'The PIN is wrong.', pinFormat: 'The PIN must have 4 to 8 digits.', pinMismatch: 'The two PINs do not match.',
+    account: 'Time account', thisWeek: 'This week', thisMonth: 'This month', balanceHours: 'Balance in hours',
+    perWeek: 'Plus and minus per week', perMonth: 'Plus and minus per month', shortWeek: (n) => `W${n}`, noBalance: 'There is no finished workday yet.',
+    ranges: { quarter: '3 months', year: 'Year', all: 'All' }, accountInfo: (balance, date) => `Balance ${balance} h on ${date}`,
     entityMissing: (id) => `${id} is not available.`, invalidValue: (name) => `Please enter a valid value for "${name}".`,
     columns: { week: 'Week', day: 'Day', date: 'Date', start: 'Start', end: 'End', breaks: 'Breaks', taken: 'Break taken', deducted: 'Break deducted', net: 'Worktime', target: 'Target', balance: 'Balance', location: 'Location', note: 'Note' },
     total: 'Total', vacationTotal: 'Vacation days', sickTotal: 'Sick days', runningNotCounted: 'running, not counted', notCountedYet: 'not counted yet',
@@ -90,6 +93,9 @@ const STRINGS = {
     settings: 'Einstellungen', pin: 'PIN', unlock: 'Öffnen', pinHint: 'Lege eine PIN mit 4 bis 8 Ziffern fest. Sie wird bei jedem Öffnen der Einstellungen abgefragt.',
     newPin: 'Neue PIN', repeatPin: 'PIN wiederholen', setPin: 'PIN festlegen', changePin: 'PIN ändern',
     wrongPin: 'Die PIN ist falsch.', pinFormat: 'Die PIN muss 4 bis 8 Ziffern haben.', pinMismatch: 'Die beiden PINs stimmen nicht überein.',
+    account: 'Arbeitszeitkonto', thisWeek: 'Diese Woche', thisMonth: 'Dieser Monat', balanceHours: 'Kontostand in Stunden',
+    perWeek: 'Plus und Minus je Woche', perMonth: 'Plus und Minus je Monat', shortWeek: (n) => `KW ${n}`, noBalance: 'Es gibt noch keinen abgeschlossenen Arbeitstag.',
+    ranges: { quarter: '3 Monate', year: 'Jahr', all: 'Gesamt' }, accountInfo: (balance, date) => `Kontostand ${balance} h am ${date}`,
     entityMissing: (id) => `${id} ist nicht verfügbar.`, invalidValue: (name) => `Bitte einen gültigen Wert für „${name}“ angeben.`,
     columns: { week: 'KW', day: 'Tag', date: 'Datum', start: 'Beginn', end: 'Ende', breaks: 'Pausen', taken: 'Pause genommen', deducted: 'Pause abgezogen', net: 'Arbeitszeit', target: 'Soll', balance: 'Plus/Minus', location: 'Arbeitsort', note: 'Bemerkung' },
     total: 'Summe', vacationTotal: 'Urlaubstage', sickTotal: 'Krankheitstage', runningNotCounted: 'läuft, nicht mitgezählt', notCountedYet: 'noch nicht mitgezählt',
@@ -104,6 +110,12 @@ const STRINGS = {
 const OFF_ICONS = { vacation: 'mdi:beach', sick: 'mdi:emoticon-sick-outline', holiday: 'mdi:party-popper', free: 'mdi:calendar-blank' };
 
 const MIN_BREAK_MS = 15 * 60000;
+
+/** Language of the texts, English unless there is a translation. */
+function language(hass) {
+  const lang = (hass?.locale?.language || hass?.language || 'en').split('-')[0];
+  return STRINGS[lang] ? lang : 'en';
+}
 
 const pad = (n) => String(n).padStart(2, '0');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -332,8 +344,7 @@ class WorktimeCard extends HTMLElement {
   }
 
   get _lang() {
-    const lang = (this._hass?.locale?.language || this._hass?.language || 'en').split('-')[0];
-    return STRINGS[lang] ? lang : 'en';
+    return language(this._hass);
   }
 
   get _t() {
@@ -1186,6 +1197,277 @@ fieldset .text { margin:8px 0 -4px -8px; }
 .primary:hover:not(:disabled) { background:color-mix(in srgb, var(--primary-color) 88%, #000); }
 `;
 
+/* ---------- Time account ---------- */
+
+const DAY_MS = 86400000;
+/** Day number, independent of daylight saving time. */
+const dayNumber = (d) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / DAY_MS;
+const firstOfMonth = (d, months = 0) => new Date(d.getFullYear(), d.getMonth() + months, 1);
+
+/** Shows the running balance with its history and the plus or minus per week or month. */
+class WorktimeAccountCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: 'open' });
+    this._range = 'quarter';
+    this._width = 0;
+    this.shadowRoot.innerHTML = `<style>${ACCOUNT_STYLE}</style><ha-card><div id="main"></div></ha-card>`;
+    this._main = this.shadowRoot.querySelector('#main');
+    this._main.addEventListener('click', (e) => {
+      const range = e.target.closest('[data-range]')?.dataset.range;
+      if (!range) return;
+      this._range = range;
+      this._render();
+      this._main.querySelector(`[data-range=${range}]`).focus();
+    });
+    this._main.addEventListener('pointermove', (e) => this._hover(e));
+    this._main.addEventListener('pointerdown', (e) => this._hover(e));
+    this._main.addEventListener('pointerleave', () => this._hover(null));
+    this._observer = new ResizeObserver(([entry]) => {
+      const width = Math.round(entry.contentRect.width);
+      if (width === this._width) return;
+      this._width = width;
+      this._render();
+    });
+  }
+
+  connectedCallback() {
+    this._observer.observe(this._main);
+  }
+
+  disconnectedCallback() {
+    this._observer.disconnect();
+  }
+
+  setConfig(config) {
+    this._config = { balance_entity: DEFAULTS.balance_entity, start_balance_entity: '', limit: null, ...config, attributes: { ...ATTRIBUTES, ...config.attributes } };
+    this._render();
+  }
+
+  set hass(hass) {
+    const old = this._hass;
+    this._hass = hass;
+    this.toggleAttribute('dark', !!hass.themes?.darkMode);
+    const { balance_entity: balance, start_balance_entity: start } = this._config || {};
+    const today = isoDay(new Date());
+    if (old && old.states[balance] === hass.states[balance] && old.states[start] === hass.states[start]
+      && language(old) === language(hass) && today === this._today) return;
+    this._today = today;
+    this._render();
+  }
+
+  getCardSize() {
+    return 8;
+  }
+
+  getGridOptions() {
+    return { columns: 'full', min_columns: 6 };
+  }
+
+  static getStubConfig() {
+    return { balance_entity: DEFAULTS.balance_entity };
+  }
+
+  /** Balance after each counted day, in minutes. */
+  _days() {
+    const c = this._config;
+    let balance = Math.round((Number(this._hass.states[c.start_balance_entity]?.state) || 0) * 60);
+    this._start = balance;
+    return [...(this._hass.states[c.balance_entity]?.attributes[c.attributes.days] || [])]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([day, delta]) => ({ day, delta, date: parseDay(day), x: dayNumber(parseDay(day)), balance: balance += delta }));
+  }
+
+  /** First and last day shown and the periods for the bars. */
+  _periods(days) {
+    const now = new Date();
+    const first = days[0].date;
+    const wanted = { quarter: addDays(now, -90), year: addDays(now, -364), all: first }[this._range];
+    let from = monday(first > wanted ? first : wanted);
+    // Weeks need room for a line, so show at least four.
+    if (dayNumber(monday(now)) - dayNumber(from) < 21) from = addDays(monday(now), -21);
+    const weekly = dayNumber(now) - dayNumber(from) <= 98;
+    const next = weekly ? (d) => addDays(d, 7) : (d) => firstOfMonth(d, 1);
+    const periods = [];
+    for (let d = weekly ? from : firstOfMonth(from); d <= now; d = next(d)) {
+      const [start, end] = [dayNumber(d), dayNumber(next(d))];
+      const list = days.filter((x) => x.x >= start && x.x < end);
+      periods.push({ date: d, start, end, sum: list.length ? list.reduce((s, x) => s + x.delta, 0) : null });
+    }
+    return { weekly, periods };
+  }
+
+  _render() {
+    if (!this._config || !this._hass || !this._width) return;
+    const lang = language(this._hass);
+    const t = STRINGS[lang];
+    const title = esc(this._config.title || t.account);
+    this._chart = null;
+    if (!this._hass.states[this._config.balance_entity]) {
+      this._main.innerHTML = `<p class="label">${title}</p><p>${t.entityMissing(esc(this._config.balance_entity))}</p>`;
+      return;
+    }
+    const days = this._days();
+    const now = new Date();
+    const sum = (from) => days.filter((d) => d.day >= isoDay(from)).reduce((s, d) => s + d.delta, 0);
+    const head = `
+      <div class="head">
+        <div><span class="label">${title}</span><b class="total">${signed(days.at(-1)?.balance ?? this._start)} h</b></div>
+        <div><span class="label">${t.thisWeek}</span><b>${signed(sum(monday(now)))} h</b></div>
+        <div><span class="label">${t.thisMonth}</span><b>${signed(sum(firstOfMonth(now)))} h</b></div>
+        ${days.length ? `<div class="ranges">${Object.entries(t.ranges).map(([key, name]) => `<button data-range="${key}" aria-pressed="${key === this._range}">${name}</button>`).join('')}</div>` : ''}
+      </div>`;
+    this._main.innerHTML = head + (days.length ? this._draw(days, t, lang) : `<p class="label">${t.noBalance}</p>`);
+  }
+
+  _draw(days, t, lang) {
+    const W = this._width;
+    const { weekly, periods } = this._periods(days);
+    const left = 36;
+    const right = W - 56;
+    const [x0, x1] = [periods[0].start, periods.at(-1).end];
+    const x = (n) => left + ((n - x0) / (x1 - x0)) * (right - left);
+    // A point marks the end of its day.
+    const shown = days.filter((d) => d.x >= x0);
+    const before = days.filter((d) => d.x < x0).at(-1)?.balance ?? this._start;
+    const begin = Math.max(x0, days[0].x);
+    const points = [[begin, before], ...shown.map((d) => [d.x + 1, d.balance])];
+
+    // Upper panel: balance
+    const [top, bottom] = [28, 188];
+    const values = points.map((p) => p[1]);
+    const limit = this._config.limit === null ? null : Number(this._config.limit) * 60;
+    if (limit !== null) values.push(limit);
+    let [low, high] = [Math.min(0, ...values), Math.max(0, ...values)];
+    const step = [15, 30, 60, 120, 240, 300, 600, 1200, 3000, 6000].find((s) => (high - low) / s <= 4) || 12000;
+    low = Math.floor(low / step) * step;
+    high = Math.max(Math.ceil(high / step) * step, low + step);
+    const y = (v) => top + ((high - v) / (high - low)) * (bottom - top);
+    const hours = (v) => (v / 60).toLocaleString(lang).replace('-', '−');
+    let grid = '';
+    for (let v = low; v <= high; v += step) {
+      grid += `<line class="${v ? 'grid' : 'zero'}" x1="${left}" x2="${right}" y1="${y(v)}" y2="${y(v)}"/>
+        <text x="${left - 8}" y="${y(v) + 4}" text-anchor="end">${hours(v)}</text>`;
+    }
+    const mark = limit === null ? '' : `<line class="limit" x1="${left}" x2="${right}" y1="${y(limit)}" y2="${y(limit)}"/>
+        <text class="strong" x="${right}" y="${y(limit) - 6}" text-anchor="end">${limit > 0 ? '+' : ''}${hours(limit)} h</text>`;
+    const line = points.map(([a, b]) => `${x(a).toFixed(1)},${y(b).toFixed(1)}`).join(' ');
+    const [endX, endY] = [x(points.at(-1)[0]), y(points.at(-1)[1])];
+
+    // Lower panel: plus and minus per period
+    const sums = periods.map((p) => p.sum || 0);
+    const [plus, minus] = [Math.max(0, ...sums), Math.max(0, ...sums.map((v) => -v))];
+    const scale = 56 / (plus + minus || 1);
+    const zero = 252 + plus * scale;
+    const base = zero + minus * scale + 18;
+    const slot = x(periods[0].end) - x(periods[0].start);
+    const bars = periods.filter((p) => p.sum !== null).map((p) => {
+      const [a, w] = [x(p.start) + 1, Math.max(2, x(p.end) - x(p.start) - 2)];
+      const h = Math.max(p.sum ? 2 : 0, Math.abs(p.sum) * scale);
+      const label = slot >= 36 ? `<text class="value" x="${a + w / 2}" y="${p.sum < 0 ? zero + h + 13 : zero - h - 4}" text-anchor="middle">${signed(p.sum)}</text>` : '';
+      return `<rect class="${p.sum < 0 ? 'minus' : 'plus'}" x="${a}" y="${p.sum < 0 ? zero : zero - h}" width="${w}" height="${h}" rx="${Math.min(3, h / 2)}"/>${label}`;
+    }).join('');
+    const month = (d) => d.toLocaleDateString(lang, { month: 'short' });
+    let ticks;
+    if (weekly && periods.length <= 6) {
+      ticks = periods.map((p) => [(x(p.start) + x(p.end)) / 2, t.shortWeek(isoWeek(p.date)), 'middle']);
+    } else if (weekly) {
+      ticks = [];
+      for (let d = firstOfMonth(periods[0].date, 1); dayNumber(d) < x1 - 7; d = firstOfMonth(d, 1)) ticks.push([x(dayNumber(d)), month(d), 'start']);
+    } else {
+      const every = Math.ceil(36 / slot);
+      ticks = periods.map((p) => [(x(p.start) + x(p.end)) / 2, month(p.date), 'middle']).filter((_, i) => (periods.length - 1 - i) % every === 0);
+    }
+    const last = days.at(-1);
+    this._chart = { points: shown, periods, weekly, x, y, x0, x1, left, right, split: bottom + 16 };
+    return `
+      <div class="chart">
+        <svg width="${W}" height="${base + 20}" role="img" aria-label="${t.accountInfo(signed(last.balance), last.date.toLocaleDateString(lang))}">
+          <text x="0" y="12">${t.balanceHours}</text>${grid}${mark}
+          <polygon class="area" points="${x(points[0][0])},${y(0)} ${line} ${endX},${y(0)}"/>
+          <polyline class="line" points="${line}"/>
+          <circle class="dot" cx="${endX}" cy="${endY}" r="5"/>
+          <text class="strong" x="${endX + 9}" y="${endY + 4}">${signed(last.balance)}</text>
+          <text x="0" y="222">${weekly ? t.perWeek : t.perMonth}</text>
+          <line class="zero" x1="${left}" x2="${right}" y1="${zero}" y2="${zero}"/>${bars}
+          ${ticks.map(([a, text, anchor]) => `<text x="${a}" y="${base + 14}" text-anchor="${anchor}">${text}</text>`).join('')}
+          <g class="cursor" hidden><line y1="${top}" y2="${bottom}"/><circle class="dot" r="4"/></g>
+        </svg>
+        <div class="tip" hidden></div>
+      </div>`;
+  }
+
+  /** Shows the values of the day or period under the pointer. */
+  _hover(e) {
+    const c = this._chart;
+    if (!c) return;
+    const tip = this._main.querySelector('.tip');
+    const cursor = this._main.querySelector('.cursor');
+    const box = this._main.querySelector('svg').getBoundingClientRect();
+    const [px, py] = e ? [e.clientX - box.left, e.clientY - box.top] : [-1, -1];
+    const n = c.x0 + ((px - c.left) / (c.right - c.left)) * (c.x1 - c.x0);
+    const inside = py >= 0 && py <= box.height && n >= c.x0 && n <= c.x1;
+    const upper = py < c.split;
+    const period = inside && !upper && c.periods.find((p) => n >= p.start && n < p.end && p.sum !== null);
+    const point = inside && upper && c.points.length
+      && c.points.reduce((a, b) => (Math.abs(b.x + 1 - n) < Math.abs(a.x + 1 - n) ? b : a));
+    tip.hidden = !period && !point;
+    cursor.toggleAttribute('hidden', !point);
+    if (tip.hidden) return;
+    const lang = language(this._hass);
+    const t = STRINGS[lang];
+    let at;
+    if (point) {
+      at = c.x(point.x + 1);
+      cursor.querySelector('line').setAttribute('transform', `translate(${at} 0)`);
+      cursor.querySelector('circle').setAttribute('cx', at);
+      cursor.querySelector('circle').setAttribute('cy', c.y(point.balance));
+      tip.innerHTML = `<b>${signed(point.balance)} h</b>${point.date.toLocaleDateString(lang, { weekday: 'short', day: 'numeric', month: 'long' })}, ${signed(point.delta)} h`;
+    } else {
+      at = (c.x(period.start) + c.x(period.end)) / 2;
+      tip.innerHTML = `<b>${signed(period.sum)} h</b>${c.weekly ? `${t.week} ${isoWeek(period.date)}` : period.date.toLocaleDateString(lang, { month: 'long', year: 'numeric' })}`;
+    }
+    tip.style.top = `${point ? 20 : c.split + 8}px`;
+    const room = box.width - tip.offsetWidth;
+    tip.style.left = `${Math.max(0, Math.min(room, at + 12 > room ? at - tip.offsetWidth - 12 : at + 12))}px`;
+  }
+}
+
+const ACCOUNT_STYLE = `
+:host { display:block; --plus:var(--worktime-work-color,#187a3a); --minus:var(--worktime-minus-color,#e8702a); }
+:host([dark]) { --plus:var(--worktime-work-color,#2f9e58); --minus:var(--worktime-minus-color,#dd6a30); }
+ha-card { padding:16px; font-size:var(--ha-font-size-m,14px); line-height:20px; color:var(--primary-text-color); font-variant-numeric:tabular-nums; }
+[hidden] { display:none !important; }
+p { margin:0; }
+.head { display:flex; flex-wrap:wrap; align-items:flex-end; gap:8px 24px; margin-bottom:16px; }
+.head b { display:block; font-size:var(--ha-font-size-l,16px); line-height:24px; font-weight:500; }
+.head .total { font-size:32px; line-height:40px; }
+.label { display:block; font-size:12px; line-height:16px; color:var(--secondary-text-color); }
+.ranges { display:flex; gap:4px; padding:4px; margin-left:auto; border-radius:20px; background:color-mix(in srgb, var(--primary-text-color) 6%, transparent); }
+.ranges button { font:inherit; font-size:12px; min-height:32px; padding:0 12px; border:0; border-radius:16px; cursor:pointer; background:none; color:var(--secondary-text-color); }
+.ranges button[aria-pressed=true] { background:color-mix(in srgb, var(--primary-color) 18%, transparent); color:var(--primary-text-color); }
+:focus-visible { outline:2px solid var(--primary-color); outline-offset:-2px; }
+.chart { position:relative; touch-action:pan-y; }
+svg { display:block; }
+text { font-family:inherit; font-size:12px; fill:var(--secondary-text-color); }
+.value { font-size:11px; }
+.strong { font-weight:500; fill:var(--primary-text-color); }
+.grid { stroke:var(--primary-text-color); stroke-opacity:.09; }
+.zero { stroke:var(--primary-text-color); stroke-opacity:.4; }
+.limit { stroke:var(--error-color,#db4437); stroke-width:1.5; stroke-dasharray:6 4; }
+.area { fill:var(--plus); fill-opacity:.12; }
+.line { fill:none; stroke:var(--plus); stroke-width:2; stroke-linejoin:round; }
+.dot { fill:var(--plus); stroke:var(--ha-card-background,var(--card-background-color,#fff)); stroke-width:2; }
+.cursor line { stroke:var(--secondary-text-color); stroke-opacity:.6; }
+rect.plus { fill:var(--plus); }
+rect.minus { fill:var(--minus); }
+.tip { position:absolute; pointer-events:none; padding:6px 10px; border-radius:8px; white-space:nowrap; font-size:12px; line-height:16px; color:var(--secondary-text-color);
+  background:var(--ha-card-background,var(--card-background-color,#fff)); border:1px solid var(--divider-color); box-shadow:0 2px 8px rgba(0,0,0,.2); }
+.tip b { display:block; font-size:14px; line-height:20px; font-weight:500; color:var(--primary-text-color); }
+`;
+
+if (!customElements.get('worktime-account-card')) customElements.define('worktime-account-card', WorktimeAccountCard);
 if (!customElements.get('worktime-card')) customElements.define('worktime-card', WorktimeCard);
 window.customCards = window.customCards || [];
 window.customCards.push({ type: 'worktime-card', name: 'Worktime Card', description: `Working hours with daily, weekly and monthly balance (v${VERSION})` });
+window.customCards.push({ type: 'worktime-account-card', name: 'Worktime Account Card', description: `Time account with its history (v${VERSION})` });

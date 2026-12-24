@@ -8,6 +8,7 @@ A Home Assistant card that shows working hours from a calendar and lets you edit
 - Correct start, end and breaks, add missing entries and delete them
 - Show vacation from calendars; add, change and delete sick days
 - Save the month shown as an Excel file
+- Second card for the time account: running balance, its history, and plus or minus per week or month
 - Change your worktime settings in a dialog, optionally behind a PIN
 - English and German, following your Home Assistant language
 - Follows the Home Assistant theme, light and dark
@@ -49,6 +50,25 @@ absence_calendars:
 | `settings` | empty | `input_number` and `input_datetime` entities to change in the settings dialog, as entity ID or as `entity` and `name`. The gear button appears only if this is set. |
 | `settings_pin_entity` | empty | `input_text` that stores the PIN for the settings dialog. Without it, the dialog opens without a PIN. |
 | `title` | Worktime | First part of the Excel file name |
+
+## Time account card
+
+```yaml
+type: custom:worktime-account-card
+balance_entity: sensor.worktime_daily_balance
+start_balance_entity: input_number.worktime_start_balance
+limit: 40
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `balance_entity` | `sensor.worktime_daily_balance` | Same sensor as above. The card adds up the daily balances, so the account covers the days this sensor lists. |
+| `start_balance_entity` | empty | `input_number` with the balance in hours before the first day |
+| `limit` | empty | Draws a line at this balance in hours, for example `40` |
+| `attributes` | see above | Only `days` is used |
+| `title` | Time account | Heading |
+
+The colors can be changed in a theme with `worktime-work-color` and `worktime-minus-color`.
 
 ## Sick days
 
