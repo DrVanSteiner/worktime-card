@@ -1,5 +1,5 @@
 /* Worktime Card: view and edit working hours in Home Assistant */
-const VERSION = '0.8.0';
+const VERSION = '0.8.1';
 
 const DEFAULTS = {
   title: '',
@@ -60,7 +60,7 @@ const STRINGS = {
     settings: 'Settings', pin: 'PIN', unlock: 'Open', pinHint: 'Choose a PIN of 4 to 8 digits. It is needed every time the settings are opened.',
     newPin: 'New PIN', repeatPin: 'Repeat PIN', setPin: 'Set PIN', changePin: 'Change PIN',
     wrongPin: 'The PIN is wrong.', pinFormat: 'The PIN must have 4 to 8 digits.', pinMismatch: 'The two PINs do not match.',
-    account: 'Time account', thisWeek: 'This week', thisMonth: 'This month', balanceHours: 'Balance in hours',
+    days: (n) => `${n} ${n === 1 ? 'day' : 'days'}`, account: 'Time account', thisWeek: 'This week', thisMonth: 'This month', balanceHours: 'Balance in hours',
     perWeek: 'Plus and minus per week', perMonth: 'Plus and minus per month', shortWeek: (n) => `W${n}`, noBalance: 'There is no finished workday yet.',
     ranges: { quarter: '3 months', year: 'Year', all: 'All' }, accountInfo: (balance, date) => `Balance ${balance} h on ${date}`,
     entityMissing: (id) => `${id} is not available.`, invalidValue: (name) => `Please enter a valid value for "${name}".`,
@@ -93,7 +93,7 @@ const STRINGS = {
     settings: 'Einstellungen', pin: 'PIN', unlock: 'Öffnen', pinHint: 'Lege eine PIN mit 4 bis 8 Ziffern fest. Sie wird bei jedem Öffnen der Einstellungen abgefragt.',
     newPin: 'Neue PIN', repeatPin: 'PIN wiederholen', setPin: 'PIN festlegen', changePin: 'PIN ändern',
     wrongPin: 'Die PIN ist falsch.', pinFormat: 'Die PIN muss 4 bis 8 Ziffern haben.', pinMismatch: 'Die beiden PINs stimmen nicht überein.',
-    account: 'Arbeitszeitkonto', thisWeek: 'Diese Woche', thisMonth: 'Dieser Monat', balanceHours: 'Kontostand in Stunden',
+    days: (n) => `${n} ${n === 1 ? 'Tag' : 'Tage'}`, account: 'Arbeitszeitkonto', thisWeek: 'Diese Woche', thisMonth: 'Dieser Monat', balanceHours: 'Kontostand in Stunden',
     perWeek: 'Plus und Minus je Woche', perMonth: 'Plus und Minus je Monat', shortWeek: (n) => `KW ${n}`, noBalance: 'Es gibt noch keinen abgeschlossenen Arbeitstag.',
     ranges: { quarter: '3 Monate', year: 'Jahr', all: 'Gesamt' }, accountInfo: (balance, date) => `Kontostand ${balance} h am ${date}`,
     entityMissing: (id) => `${id} ist nicht verfügbar.`, invalidValue: (name) => `Bitte einen gültigen Wert für „${name}“ angeben.`,
@@ -1240,7 +1240,7 @@ class WorktimeAccountCard extends HTMLElement {
   }
 
   setConfig(config) {
-    this._config = { balance_entity: DEFAULTS.balance_entity, start_balance_entity: '', limit: null, ...config, attributes: { ...ATTRIBUTES, ...config.attributes } };
+    this._config = { balance_entity: DEFAULTS.balance_entity, start_balance_entity: '', day_length_entity: '', limit: null, ...config, attributes: { ...ATTRIBUTES, ...config.attributes } };
     this._render();
   }
 
@@ -1248,9 +1248,10 @@ class WorktimeAccountCard extends HTMLElement {
     const old = this._hass;
     this._hass = hass;
     this.toggleAttribute('dark', !!hass.themes?.darkMode);
-    const { balance_entity: balance, start_balance_entity: start } = this._config || {};
+    const { balance_entity: balance, start_balance_entity: start, day_length_entity: length } = this._config || {};
     const today = isoDay(new Date());
     if (old && old.states[balance] === hass.states[balance] && old.states[start] === hass.states[start]
+      && old.states[length] === hass.states[length]
       && language(old) === language(hass) && today === this._today) return;
     this._today = today;
     this._render();
@@ -1276,6 +1277,14 @@ class WorktimeAccountCard extends HTMLElement {
     return [...(this._hass.states[c.balance_entity]?.attributes[c.attributes.days] || [])]
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([day, delta]) => ({ day, delta, date: parseDay(day), x: dayNumber(parseDay(day)), balance: balance += delta }));
+  }
+
+  /** Balance as workdays plus the remaining time, null without a day length or below one day. */
+  _inDays(minutes, t) {
+    const length = Math.round((Number(this._hass.states[this._config.day_length_entity]?.state) || 0) * 60);
+    if (length <= 0 || Math.abs(minutes) < length) return null;
+    const rest = Math.abs(minutes) % length;
+    return `${minutes < 0 ? '−' : '+'}${t.days(Math.floor(Math.abs(minutes) / length))}${rest ? ` ${duration(rest)} h` : ''}`;
   }
 
   /** First and last day shown and the periods for the bars. */
@@ -1310,9 +1319,11 @@ class WorktimeAccountCard extends HTMLElement {
     const days = this._days();
     const now = new Date();
     const sum = (from) => days.filter((d) => d.day >= isoDay(from)).reduce((s, d) => s + d.delta, 0);
+    const total = days.at(-1)?.balance ?? this._start;
+    const inDays = this._inDays(total, t);
     const head = `
       <div class="head">
-        <div><span class="label">${title}</span><b class="total">${signed(days.at(-1)?.balance ?? this._start)} h</b></div>
+        <div><span class="label">${title}${inDays ? ` (${signed(total)} h)` : ''}</span><b class="total">${inDays || `${signed(total)} h`}</b></div>
         <div><span class="label">${t.thisWeek}</span><b>${signed(sum(monday(now)))} h</b></div>
         <div><span class="label">${t.thisMonth}</span><b>${signed(sum(firstOfMonth(now)))} h</b></div>
         ${days.length ? `<div class="ranges">${Object.entries(t.ranges).map(([key, name]) => `<button data-range="${key}" aria-pressed="${key === this._range}">${name}</button>`).join('')}</div>` : ''}

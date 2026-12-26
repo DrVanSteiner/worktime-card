@@ -57,6 +57,7 @@ absence_calendars:
 type: custom:worktime-account-card
 balance_entity: sensor.worktime_daily_balance
 start_balance_entity: input_number.worktime_start_balance
+day_length_entity: input_number.worktime_target_per_day
 limit: 40
 ```
 
@@ -64,6 +65,7 @@ limit: 40
 |---|---|---|
 | `balance_entity` | `sensor.worktime_daily_balance` | Same sensor as above. The card adds up the daily balances, so the account covers the days this sensor lists. |
 | `start_balance_entity` | empty | `input_number` with the balance in hours before the first day |
+| `day_length_entity` | empty | `input_number` with the hours of one workday. From one workday up, the balance at the top is then shown as workdays plus hours and minutes, with the hours next to the heading. |
 | `limit` | empty | Draws a line at this balance in hours, for example `40` |
 | `attributes` | see above | Only `days` is used |
 | `title` | Time account | Heading |
